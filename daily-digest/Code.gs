@@ -77,6 +77,11 @@ const INTERESTING_HEADERS = [
     'Timestamp (UTC)'
 ];
 
+const NUMERIC_INTERESTING_HEADERS = {
+    'Priority': true,
+    'Data Bytes': true
+};
+
 // ============================================================================
 // MAIN ENTRY POINTS (selectable from the Apps Script toolbar dropdown)
 // ============================================================================
@@ -624,6 +629,37 @@ function classifyInterestingEvent_(classification, cves, httpSummary, httpMethod
 // ============================================================================
 
 /**
+ * Derives contiguous 1-based text column ranges from headers, excluding numeric columns.
+ */
+function getTextColumnRuns_(headers, numericHeaderMap) {
+    const numericMap = numericHeaderMap || NUMERIC_INTERESTING_HEADERS;
+    const runs = [];
+    let runStart = null;
+    let runLen = 0;
+
+    for (let i = 0; i < headers.length; i++) {
+        const isNumeric = Boolean(numericMap[headers[i]]);
+        if (!isNumeric) {
+            if (runStart === null) {
+                runStart = i + 1;
+                runLen = 1;
+            } else {
+                runLen++;
+            }
+        } else if (runStart !== null) {
+            runs.push({ startCol: runStart, numCols: runLen });
+            runStart = null;
+            runLen = 0;
+        }
+    }
+
+    if (runStart !== null) {
+        runs.push({ startCol: runStart, numCols: runLen });
+    }
+    return runs;
+}
+
+/**
  * Neutralizes spreadsheet formula injection in untrusted string cells.
  * Keeps numbers and booleans intact.
  */
@@ -679,10 +715,11 @@ function syncInterestingToSheet_(events, folderCache) {
         const startRow = sheet.getLastRow() + 1;
         const numRows = sanitizedRows.length;
 
-        // Defense-in-depth: enforce plain-text format (@) on text columns while preserving numeric Priority (col 4) and Data Bytes (col 17)
-        sheet.getRange(startRow, 1, numRows, 3).setNumberFormat('@');
-        sheet.getRange(startRow, 5, numRows, 12).setNumberFormat('@');
-        sheet.getRange(startRow, 18, numRows, 3).setNumberFormat('@');
+        // Defense-in-depth: dynamically enforce plain-text format (@) on all non-numeric columns
+        const textRuns = getTextColumnRuns_(INTERESTING_HEADERS, NUMERIC_INTERESTING_HEADERS);
+        for (let r = 0; r < textRuns.length; r++) {
+            sheet.getRange(startRow, textRuns[r].startCol, numRows, textRuns[r].numCols).setNumberFormat('@');
+        }
 
         sheet.getRange(startRow, 1, numRows, INTERESTING_HEADERS.length).setValues(sanitizedRows);
     }
@@ -1211,6 +1248,8 @@ if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
         CONFIG: CONFIG,
         INTERESTING_HEADERS: INTERESTING_HEADERS,
+        NUMERIC_INTERESTING_HEADERS: NUMERIC_INTERESTING_HEADERS,
+        getTextColumnRuns_: getTextColumnRuns_,
         testDailyDigestLast24h: testDailyDigestLast24h,
         sendYesterdayDigest: sendYesterdayDigest,
         installDigestTrigger: installDigestTrigger,

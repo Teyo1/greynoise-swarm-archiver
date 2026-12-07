@@ -39,8 +39,22 @@ jobs:
             }
           "
 
-      - name: Run unit test suite
-        run: npm test
+      - name: Run unit test suite (enforce non-zero test count)
+        run: |
+          node -e "
+            const fs = require('fs');
+            const { execSync } = require('child_process');
+            const files = fs.existsSync('tests') ? fs.readdirSync('tests').filter(f => f.endsWith('.test.js')) : [];
+            if (files.length === 0) throw new Error('No *.test.js files found in tests/');
+            const out = execSync('npm test', { encoding: 'utf8' });
+            process.stdout.write(out);
+            const totalMatch = out.match(/tests\s+(\d+)/);
+            const passMatch = out.match(/pass\s+(\d+)/);
+            const failMatch = out.match(/fail\s+(\d+)/);
+            if (!totalMatch || Number(totalMatch[1]) === 0) throw new Error('Zero tests executed');
+            if (!passMatch || Number(passMatch[1]) === 0) throw new Error('Zero tests passed');
+            if (failMatch && Number(failMatch[1]) > 0) throw new Error('Test failures detected');
+          "
 
   secrets:
     name: Gitleaks Secret Scan

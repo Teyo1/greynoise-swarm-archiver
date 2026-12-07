@@ -12,12 +12,14 @@ test('Script Properties API key management and log redaction', () => {
 
     assert.equal(collector.CONFIG.API_KEY_PROP_NAME, 'GREYNOISE_API_KEY');
     assert.equal(Object.prototype.hasOwnProperty.call(collector.CONFIG, 'API_KEY'), false);
+    assert.equal(collector.setApiKey, undefined);
 
     assert.throws(() => collector.getCleanApiKey_(), /GREYNOISE_API_KEY/);
-    assert.throws(() => collector.setApiKey(''), /Provide a valid API key/);
-    assert.throws(() => collector.setApiKey('YOUR_GREYNOISE_API_KEY_HERE'), /Provide a valid API key/);
 
-    collector.setApiKey('gn_mock_secret_value_1234567890');
+    env.globals.PropertiesService.getScriptProperties().setProperty('GREYNOISE_API_KEY', 'YOUR_GREYNOISE_API_KEY_HERE');
+    assert.throws(() => collector.getCleanApiKey_(), /GREYNOISE_API_KEY/);
+
+    env.globals.PropertiesService.getScriptProperties().setProperty('GREYNOISE_API_KEY', 'gn_mock_secret_value_1234567890');
     assert.equal(collector.getCleanApiKey_(), 'gn_mock_secret_value_1234567890');
 
     env.globals.UrlFetchApp.fetch = () => ({
@@ -295,7 +297,7 @@ test('normalizeToEpochMs_ converts epoch sec, epoch ms, numeric strings, ISO str
     assert.equal(collector.normalizeToEpochMs_('not-a-date'), null);
 });
 
-test('fetchAllSessionsInWindow_ recursively splits truncated windows to achieve 100% lossless capture', () => {
+test('fetchAllSessionsInWindow_ recursively splits truncated windows to achieve full sub-window capture', () => {
     const startMs = Date.UTC(2026, 11, 7, 10, 0, 0);
     const endMs = startMs + 60000;
     const midMs = startMs + 30000;

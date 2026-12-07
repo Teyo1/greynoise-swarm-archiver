@@ -2,7 +2,7 @@
 
 ![CI](https://github.com/teyo1/greynoise-swarm-archiver/actions/workflows/ci.yml/badge.svg)
 
-Serverless, near-zero-cost CTI telemetry pipeline that archives **100% of GreyNoise Swarm sensor sessions** into hourly UTC JSONL files on Google Drive and delivers a daily, noise-filtered threat intelligence digest and hardened Google Sheets tracker using **Google Apps Script**.
+Serverless, near-zero-cost CTI telemetry pipeline that archives GreyNoise Swarm sensor sessions into hourly UTC JSONL files on Google Drive (**lossless by design, with automated gap detection**) and delivers a daily, noise-filtered threat intelligence digest and hardened Google Sheets tracker using **Google Apps Script**.
 
 > **Economics & Scale:** ~€1 sensor activation (e.g., low-cost cloud VM) + **€0/month** serverless compute and storage via Google Apps Script and Google Drive, engineered to sustain **~30,000+ sessions/day** without dropping truncated API windows.
 
@@ -10,7 +10,7 @@ Serverless, near-zero-cost CTI telemetry pipeline that archives **100% of GreyNo
 
 ## Motivation
 
-Deploying an internet-facing honeypot/sensor is only half the problem — retaining **lossless, queryable telemetry** without maintaining databases, ELK clusters, or paid SIEM ingestion is where most independent CTI setups break down.
+Deploying an internet-facing honeypot/sensor is only half the problem — retaining **high-integrity, queryable telemetry** (**lossless by design, with automated gap detection**) without maintaining databases, ELK clusters, or paid SIEM ingestion is where most independent CTI setups break down.
 
 This project participates in internet-wide malicious traffic observation while archiving complete session telemetry (network flows, TCP/TLS/SSH/HTTP fingerprints, source ASN/geo intelligence, and GreyNoise enrichment) in an open, tool-agnostic **hourly JSONL** format (`schema_version: "3.1"`) ready for downstream analysis in **DuckDB**, **Python**, or **MISP**.
 
@@ -44,18 +44,18 @@ flowchart LR
 
 ---
 
-## Key Features (v1.1.0)
+## Key Features (v1.1.1)
 
-- **100% Lossless Collection & Gap Telemetry (`collector/Code.gs`)**
-  - **Automatic Time-Window Splitting:** GreyNoise API queries may return fewer results than `total`. Whenever `reportedTotal > gotCount`, `fetchAllSessionsInWindow_()` recursively splits the window down to `MIN_SPLIT_WINDOW_MS` (`100` ms, `MAX_SPLIT_FANOUT: 12`, `MAX_SPLIT_DEPTH: 10`).
-  - **Explicit Gap Recording:** If an extreme burst still exceeds capacity at `MIN_SPLIT_WINDOW_MS` or `MAX_SPLIT_DEPTH`, the watermark keeps advancing (never deadlocking the pipeline) while recording structured gap entries to `03_Reports/collection_gaps.jsonl`.
+- **Lossless by Design, with Automated Gap Detection (`collector/Code.gs`)**
+  - **Automatic Time-Window Splitting:** GreyNoise API queries may return fewer results than `total`. Whenever `reportedTotal > gotCount`, `fetchAllSessionsInWindow_()` recursively splits the window down to `MIN_SPLIT_WINDOW_MS` (`100` ms, `MAX_SPLIT_FANOUT: 12`, `MAX_SPLIT_DEPTH: 10`), targeting full session capture.
+  - **Explicit Gap Recording:** If an extreme burst still exceeds capacity at `MIN_SPLIT_WINDOW_MS` or `MAX_SPLIT_DEPTH`, the watermark keeps advancing (never deadlocking the pipeline) while recording structured gap entries in `03_Reports/collection_gaps.jsonl` and surfacing them in the daily digest.
   - **Single-Lock Unified Scheduling:** `collectAndEnrich()` runs raw collection (`MAX_COLLECT_RUNTIME_MS: 180000`) followed by enrichment (`MAX_RUNTIME_MS: 270000`) under a single `LockService.getScriptLock()`, eliminating lock starvation between overlapping triggers.
   - **Calibrated Overlap & Watermarking:** Uses `OVERLAP_MINUTES: 20` (operators should calibrate this from the P99.9 of `event_meta.ingest_delay_ms` observed in their own archive) and `PropertiesService` watermark (`GN_SWARM_RAW_WATERMARK_MS_V3`).
   - **Drive I/O Optimization:** Per-run `folderCache` eliminates repeated `YYYY/MM/DD` Drive folder lookups, and `mergeAndWriteHourlyJsonl_()` merges into `cachedIndex` in memory without re-reading the same hourly file.
 - **Strict `null` vs `false` Schema (`v3.1`)**
   - Uses `toNullableBoolean_()` so missing, skipped, or rate-limited attributes (`riot`, `noise`, `spoofable`, `tcp_syn_validated`, `tcp_syn_ack_validated`, `swapped`, `is_bot`, `is_vpn`, `is_tor`, `is_mobile`, `is_bogon`, `rdns_validated`, and `last_seen`) stay `null` instead of falsely coercing to `false` or synthetic timestamps.
 - **Google Sheets Formula Injection Defense (`daily-digest/Code.gs`)**
-  - Every untrusted cell passes through `sanitizeSheetCell_()` (neutralizing leading whitespace/control characters followed by `=`, `+`, `-`, `@`, `\t`, or `\r` with a leading `'`) and receives `.setNumberFormat('@')` on text columns, while preserving numeric `Priority` and `Data Bytes` columns.
+  - Every untrusted cell passes through `sanitizeSheetCell_()` (neutralizing leading whitespace/control characters followed by `=`, `+`, `-`, `@`, `\t`, or `\r` with a leading `'`) and receives `.setNumberFormat('@')` dynamically across all non-numeric headers derived from `INTERESTING_HEADERS` (`getTextColumnRuns_()`), while preserving numeric `Priority` and `Data Bytes` columns (`NUMERIC_INTERESTING_HEADERS`).
 - **Raw vs. Enriched Coverage & Gap Alerts**
   - Compares unique sessions in `01_Raw` vs. `02_Enriched` across the digest period and checks `03_Reports/collection_gaps.jsonl` for overlapping bursts, rendering a color-coded status banner in both HTML and plain-text emails.
 - **Signal Over Noise & Normalized Grouping**
@@ -173,10 +173,9 @@ Each line in `02_Enriched/YYYY/MM/DD/YYYY-MM-DD_HH.jsonl` follows the unified `3
 
 1. Open [script.google.com](https://script.google.com) and create a **New project** (e.g., `GreyNoise Swarm Collector`).
 2. Replace `Code.gs` with [`collector/Code.gs`](collector/Code.gs).
-3. Configure your GreyNoise API key securely in **Script Properties** (never hardcode keys in `Code.gs`):
+3. Configure your GreyNoise API key securely in **Script Properties** (the only recommended method; never store keys in `Code.gs` or invoke parameterized helpers in the editor):
    - Open **Project Settings -> Script Properties -> Add script property**.
    - Set **Property** = `GREYNOISE_API_KEY` and **Value** = `<your GreyNoise API key>`.
-   - *(Alternative: call `setApiKey('your-key')` temporarily once, then delete the call.)*
 4. Update non-secret settings in `CONFIG` at the top of `collector/Code.gs`:
    - **`ONLY_AFTER_UTC`**: Set your collection start timestamp in UTC ISO format (e.g., `'2026-12-01T00:00:00Z'`).
    - **`EXCLUDE_PROFILES` / `INCLUDE_ONLY_PROFILES`**: Optional persona filters (default excludes `'Google Web Server'`).

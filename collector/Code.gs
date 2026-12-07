@@ -1,5 +1,5 @@
 /**
- * GreyNoise Swarm Archive v1.1.0 (Schema v3.1) — 100% Lossless Collection, Gap Tracking & Enrichment
+ * GreyNoise Swarm Archive v1.1.1 (Schema v3.1) — Lossless-by-Design Collection, Gap Tracking & Enrichment
  *
  * Folder structure (symmetrical UTC hourly layout):
  *   GreyNoise Swarm Archive/
@@ -68,24 +68,6 @@ const WATERMARK_PROP_KEY = 'GN_SWARM_RAW_WATERMARK_MS_V3';
 // ============================================================================
 // MAIN ENTRY POINTS (selectable from the Apps Script toolbar dropdown)
 // ============================================================================
-
-/**
- * Optional helper to store your GreyNoise API key in Script Properties.
- * Recommended alternative: Project Settings -> Script Properties -> GREYNOISE_API_KEY.
- */
-function setApiKey(apiKey) {
-    const cleaned = String(apiKey || '').trim();
-    if (!cleaned || cleaned === 'YOUR_GREYNOISE_API_KEY_HERE') {
-        throw new Error(
-            'Provide a valid API key to setApiKey(apiKey), or set ' +
-            (CONFIG.API_KEY_PROP_NAME || 'GREYNOISE_API_KEY') +
-            ' in Apps Script Project Settings -> Script Properties.'
-        );
-    }
-    const propName = CONFIG.API_KEY_PROP_NAME || 'GREYNOISE_API_KEY';
-    PropertiesService.getScriptProperties().setProperty(propName, cleaned);
-    Logger.log('Saved API key to Script Properties under "' + propName + '" (length: ' + cleaned.length + ' chars).');
-}
 
 /**
  * 1. Verifies API key connectivity against both the Community and Sessions APIs.
@@ -694,7 +676,7 @@ function getCleanApiKey_() {
     if (!key || key === 'YOUR_GREYNOISE_API_KEY_HERE') {
         throw new Error(
             'GreyNoise API key not configured. Add Script Property "' + propName +
-            '" in Apps Script Project Settings -> Script Properties (or call setApiKey(key)).'
+            '" in Apps Script Project Settings -> Script Properties.'
         );
     }
     return key;
@@ -1575,7 +1557,6 @@ if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
         CONFIG: CONFIG,
         WATERMARK_PROP_KEY: WATERMARK_PROP_KEY,
-        setApiKey: setApiKey,
         testApiKey: testApiKey,
         collectAndEnrich: collectAndEnrich,
         runFullPipeline: runFullPipeline,
