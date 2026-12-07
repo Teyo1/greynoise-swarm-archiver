@@ -1,0 +1,14 @@
+{
+  "name": "greynoise-swarm-archive",
+  "version": "1.1.0",
+  "description": "Serverless Google Apps Script CTI archival and daily threat digest pipeline for GreyNoise Swarm sensors.",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "lint:syntax": "node --check < collector/Code.gs && node --check < daily-digest/Code.gs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}

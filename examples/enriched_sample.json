@@ -22,7 +22,7 @@
     ],
     "origin_pcap": "capture_20261207_0814.pcap",
     "source_type": "greynoise_swarm_session",
-    "schema_version": "3.0"
+    "schema_version": "3.1"
   },
   "sensor_persona": {
     "sensor_id": "sensor-00000000-0000-0000-0000-000000000001",
@@ -78,7 +78,7 @@
     ],
     "ja4t_cnt": 1,
     "tcp_syn_validated": true,
-    "tcp_syn_ack_validated": true,
+    "tcp_syn_ack_validated": null,
     "tcp_seq_src": 1048576001,
     "tcp_seq_dst": 2097152001,
     "src_isn_cnt": 1,
@@ -155,8 +155,8 @@
     "is_bot": false,
     "is_vpn": false,
     "is_tor": false,
-    "is_mobile": false,
-    "is_bogon": false,
+    "is_mobile": null,
+    "is_bogon": null,
     "vpn_service": "",
     "url": ""
   },
@@ -172,14 +172,14 @@
   "greynoise_enrichment": {
     "session_classification": "malicious",
     "classification": "malicious",
-    "spoofable": false,
-    "community_lookup_status": "hit",
-    "noise": true,
-    "riot": false,
+    "spoofable": null,
+    "community_lookup_status": "skipped",
+    "noise": null,
+    "riot": null,
     "riot_name": "",
-    "last_seen": "2026-12-07",
-    "link": "https://viz.greynoise.io/ip/198.51.100.24",
-    "message": "Success"
+    "last_seen": null,
+    "link": "",
+    "message": ""
   },
   "tags_classification": {
     "actors": [],

@@ -1,0 +1,16 @@
+title = "GreyNoise Swarm Archive Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow documentation placeholders and unit test mock keys"
+regexes = [
+  '''YOUR_GREYNOISE_API_KEY_HERE''',
+  '''your\.email@example\.com''',
+  '''gn_mock_secret_value_1234567890''',
+  '''mock-valid-key'''
+]
+paths = [
+  '''examples/enriched_sample\.json'''
+]

@@ -1,10 +1,13 @@
 /**
- * GreyNoise Swarm — Interesting Hits & Daily Threat Digest v2.0 (Standalone)
+ * GreyNoise Swarm — Interesting Hits & Daily Threat Digest v2.1 (v1.1.0 Hardened)
  *
- * Reads the hourly enriched archive (read-only):
+ * Reads the hourly enriched archive and raw coverage baseline (read-only):
  *   GreyNoise Swarm Archive/02_Enriched/YYYY/MM/DD/YYYY-MM-DD_HH.jsonl
+ *   GreyNoise Swarm Archive/01_Raw/YYYY/MM/DD/YYYY-MM-DD_HH.jsonl
+ *   GreyNoise Swarm Archive/03_Reports/collection_gaps.jsonl
  *
- * Appends high-signal events (excluding benign scanners) to a Google Sheet:
+ * Appends high-signal events (excluding benign scanners) to a Google Sheet
+ * with spreadsheet formula-injection sanitization:
  *   GreyNoise Swarm Archive/03_Reports/GreyNoise_Interesting_Hits
  *
  * Sends a daily HTML + plain-text digest at ~09:30 (configurable timezone)
@@ -22,8 +25,10 @@ const CONFIG = {
 
     // 2. ARCHIVE & INTERESTING HITS SHEET LOCATIONS IN GOOGLE DRIVE
     ROOT_FOLDER_NAME: 'GreyNoise Swarm Archive',
+    RAW_FOLDER_NAME: '01_Raw',
     ENRICHED_FOLDER_NAME: '02_Enriched',
     REPORTS_FOLDER_NAME: '03_Reports',
+    GAPS_LOG_FILENAME: 'collection_gaps.jsonl',
     INTERESTING_SHEET_NAME: 'GreyNoise_Interesting_Hits',
     INTERESTING_TAB_NAME: 'Interesting',
     MAX_SHEET_ROWS: 100000, // 20 columns x 100,000 rows = 2M cells (safely below Google Sheets' 10M cell limit)
@@ -43,9 +48,9 @@ const CONFIG = {
     MAX_TABLE_ROWS: 100,
     SEND_WHEN_EMPTY: true,
 
-    // Persona-specific and exploitation keywords for highlighting high-signal HTTP requests
+    // Tightened persona-specific HTTP keywords (prevents false positives on generic scanner paths)
     FUXA_KEYWORDS: [
-        'fuxa', '/api/', 'runscript', 'project', 'device', 'settings', 'upload', 'exec', 'cmd'
+        'fuxa', '/api/runscript', '/api/project', '/api/device', '/api/settings', '/api/upload', 'runscript'
     ]
 };
 
@@ -135,17 +140,18 @@ function removeDigestTrigger() {
 }
 
 // ============================================================================
-// CORE LOGIC: READ ARCHIVE, UPDATE SHEET & SEND DIGEST EMAIL
+// CORE LOGIC: READ ARCHIVE, CHECK COVERAGE, UPDATE SHEET & SEND DIGEST EMAIL
 // ============================================================================
 
 function runDigestAndSheetForRange_(startMs, endMs, periodLabel, isTest) {
+    const folderCache = {};
     const recipient = resolveRecipientEmail_();
-    const result = collectDigestAndInteresting_(startMs, endMs);
+    const result = collectDigestAndInteresting_(startMs, endMs, folderCache);
 
     // Append newly discovered interesting hits to GreyNoise_Interesting_Hits
-    const sheetInfo = syncInterestingToSheet_(result.interestingEvents);
+    const sheetInfo = syncInterestingToSheet_(result.interestingEvents, folderCache);
 
-    if (result.totalSessions === 0 && !CONFIG.SEND_WHEN_EMPTY) {
+    if (result.totalSessions === 0 && result.rawSessionsCount === 0 && result.collectionGaps.length === 0 && !CONFIG.SEND_WHEN_EMPTY) {
         Logger.log('Daily digest (' + periodLabel + '): 0 sessions, email skipped.');
         return;
     }
@@ -156,6 +162,7 @@ function runDigestAndSheetForRange_(startMs, endMs, periodLabel, isTest) {
         ' | Interesting: ' + result.interestingEvents.length +
         (result.cveEventsCount > 0 ? ' | CVE: ' + result.cveEventsCount : '') +
         (result.interestingHttpCount > 0 ? ' | HTTP: ' + result.interestingHttpCount : '') +
+        (result.collectionGaps.length > 0 ? ' | GAPS: ' + result.collectionGaps.length : '') +
         ' (total ' + result.totalSessions + ')';
 
     const htmlBody = buildHtmlEmail_(result, sheetInfo, periodLabel, startMs, endMs, isTest);
@@ -172,8 +179,11 @@ function runDigestAndSheetForRange_(startMs, endMs, periodLabel, isTest) {
     Logger.log(
         'Daily digest sent -> ' + recipient +
         ' | Period: ' + periodLabel +
-        ' | Hourly files read: ' + result.filesRead +
-        ' | Total sessions: ' + result.totalSessions +
+        ' | Enriched files read: ' + result.filesRead +
+        ' | Raw files read: ' + result.rawFilesRead +
+        ' | Enriched / Raw: ' + result.totalSessions + ' / ' + result.rawSessionsCount +
+        ' (' + result.coveragePercent + '%)' +
+        ' | Gaps: ' + result.collectionGaps.length +
         ' | Interesting hits: ' + result.interestingEvents.length +
         ' | New sheet rows added: ' + sheetInfo.addedCount +
         ' | Notable groups in email: ' + result.topHits.length +
@@ -181,18 +191,20 @@ function runDigestAndSheetForRange_(startMs, endMs, periodLabel, isTest) {
     );
 }
 
-function collectDigestAndInteresting_(startMs, endMs) {
-    const rootIter = DriveApp.getFoldersByName(CONFIG.ROOT_FOLDER_NAME);
-    if (!rootIter.hasNext()) {
+function collectDigestAndInteresting_(startMs, endMs, folderCache) {
+    const cache = folderCache || {};
+    const rootFolder = findFolderByName_(null, CONFIG.ROOT_FOLDER_NAME, cache);
+    if (!rootFolder) {
         throw new Error('Folder "' + CONFIG.ROOT_FOLDER_NAME + '" was not found in Google Drive.');
     }
-    const rootFolder = rootIter.next();
 
-    const enrichedIter = rootFolder.getFoldersByName(CONFIG.ENRICHED_FOLDER_NAME);
-    if (!enrichedIter.hasNext()) {
+    const enrichedFolder = findFolderByName_(rootFolder, CONFIG.ENRICHED_FOLDER_NAME, cache);
+    if (!enrichedFolder) {
         throw new Error('Subfolder "' + CONFIG.ENRICHED_FOLDER_NAME + '" was not found.');
     }
-    const enrichedFolder = enrichedIter.next();
+
+    const rawFolder = findFolderByName_(rootFolder, CONFIG.RAW_FOLDER_NAME, cache);
+    const reportsFolder = findFolderByName_(rootFolder, CONFIG.REPORTS_FOLDER_NAME, cache);
 
     const hourKeys = listUtcHourKeysInRange_(startMs, endMs);
     const seenEventIds = {};
@@ -224,7 +236,7 @@ function collectDigestAndInteresting_(startMs, endMs) {
     let torCount = 0;
 
     for (let h = 0; h < hourKeys.length; h++) {
-        const file = findHourlyJsonlFile_(enrichedFolder, hourKeys[h]);
+        const file = findHourlyJsonlFile_(enrichedFolder, hourKeys[h], cache);
         if (!file) continue;
 
         filesRead++;
@@ -243,7 +255,7 @@ function collectDigestAndInteresting_(startMs, endMs) {
             }
 
             const meta = rec.event_meta || {};
-            const eventId = meta.event_id ? String(meta.event_id) : '';
+            const eventId = meta.event_id ? String(meta.event_id).trim() : '';
             if (eventId && seenEventIds[eventId]) continue;
 
             const tsMs = parseTimestampMs_(meta.timestamp_utc || meta.first_packet_utc || meta.timestamp_raw);
@@ -287,9 +299,9 @@ function collectDigestAndInteresting_(startMs, endMs) {
             if (intel.is_vpn) vpnCount++;
             if (intel.is_tor) torCount++;
 
-            const tags = Array.isArray(tc.tags) ? tc.tags.filter(Boolean).map(String) : [];
-            const cves = Array.isArray(tc.cves) ? tc.cves.filter(Boolean).map(String) : [];
-            const actors = Array.isArray(tc.actors) ? tc.actors.filter(Boolean).map(String) : [];
+            const tags = uniqueSortedStrings_(tc.tags);
+            const cves = uniqueSortedStrings_(tc.cves);
+            const actors = uniqueSortedStrings_(tc.actors);
 
             for (let t = 0; t < tags.length; t++) incrementMap_(tagCounts, tags[t]);
             for (let c = 0; c < cves.length; c++) incrementMap_(cveCounts, cves[c]);
@@ -399,6 +411,20 @@ function collectDigestAndInteresting_(startMs, endMs) {
         }
     }
 
+    // Raw vs. Enriched coverage check across the same UTC hour range
+    const rawCoverage = measureRawCoverage_(rawFolder, hourKeys, startMs, endMs, cache);
+    const missingEnrichmentCount = Math.max(0, rawCoverage.rawSessionsCount - totalSessions);
+    const coveragePercent = rawCoverage.rawSessionsCount > 0
+        ? Math.min(100, Math.round((totalSessions / rawCoverage.rawSessionsCount) * 1000) / 10)
+        : 100;
+
+    // Collection gap check from 03_Reports/collection_gaps.jsonl
+    const collectionGaps = loadCollectionGapsInRange_(reportsFolder, startMs, endMs);
+    let estimatedMissingFromGaps = 0;
+    for (let g = 0; g < collectionGaps.length; g++) {
+        estimatedMissingFromGaps += Number(collectionGaps[g].estimated_missing) || 0;
+    }
+
     interestingEvents.sort(function(a, b) {
         if (a.tsMs !== b.tsMs) return a.tsMs - b.tsMs;
         return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
@@ -413,8 +439,14 @@ function collectDigestAndInteresting_(startMs, endMs) {
 
     return {
         filesRead: filesRead,
+        rawFilesRead: rawCoverage.rawFilesRead,
         hoursExpected: hourKeys.length,
         totalSessions: totalSessions,
+        rawSessionsCount: rawCoverage.rawSessionsCount,
+        missingEnrichmentCount: missingEnrichmentCount,
+        coveragePercent: coveragePercent,
+        collectionGaps: collectionGaps,
+        estimatedMissingFromGaps: estimatedMissingFromGaps,
         uniqueIpCount: Object.keys(uniqueIps).length,
         interestingUniqueIpCount: Object.keys(interestingUniqueIps).length,
         payloadEventsCount: payloadEventsCount,
@@ -440,6 +472,100 @@ function collectDigestAndInteresting_(startMs, endMs) {
     };
 }
 
+function measureRawCoverage_(rawFolder, hourKeys, startMs, endMs, folderCache) {
+    if (!rawFolder) {
+        return { rawFilesRead: 0, rawSessionsCount: 0 };
+    }
+
+    let rawFilesRead = 0;
+    let rawSessionsCount = 0;
+    const seenRawIds = {};
+
+    for (let h = 0; h < hourKeys.length; h++) {
+        const hk = hourKeys[h];
+        const file = findHourlyJsonlFile_(rawFolder, hk, folderCache);
+        if (!file) continue;
+
+        rawFilesRead++;
+        const text = file.getBlob().getDataAsString('UTF-8');
+        const lines = text.split('\n');
+
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i].trim();
+            if (!line) continue;
+
+            let rawObj;
+            try {
+                rawObj = JSON.parse(line);
+            } catch (e) {
+                continue;
+            }
+
+            const tsMs = extractRawTimestampMs_(rawObj);
+            if (tsMs === null || tsMs < startMs || tsMs >= endMs) {
+                continue;
+            }
+
+            const rawId = extractRawEventId_(rawObj);
+            if (rawId) {
+                if (seenRawIds[rawId]) continue;
+                seenRawIds[rawId] = true;
+            }
+            rawSessionsCount++;
+        }
+    }
+
+    return {
+        rawFilesRead: rawFilesRead,
+        rawSessionsCount: rawSessionsCount
+    };
+}
+
+function loadCollectionGapsInRange_(reportsFolder, startMs, endMs) {
+    if (!reportsFolder) return [];
+    const fileName = CONFIG.GAPS_LOG_FILENAME || 'collection_gaps.jsonl';
+    const fileIter = reportsFolder.getFilesByName(fileName);
+    if (!fileIter.hasNext()) return [];
+
+    const text = fileIter.next().getBlob().getDataAsString('UTF-8');
+    const lines = text.split('\n');
+    const overlapping = [];
+    const seenKeys = {};
+
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (!line) continue;
+
+        let gap;
+        try {
+            gap = JSON.parse(line);
+        } catch (e) {
+            continue;
+        }
+        if (!gap || !gap.start_utc || !gap.end_utc) continue;
+
+        const gStart = parseTimestampMs_(gap.start_utc);
+        const gEnd = parseTimestampMs_(gap.end_utc);
+        if (gStart === null || gEnd === null) continue;
+
+        const overlaps = (gStart === gEnd)
+            ? (gStart >= startMs && gStart < endMs)
+            : (gStart < endMs && gEnd > startMs);
+        if (!overlaps) continue;
+
+        const key = gap.start_utc + '|' + gap.end_utc;
+        if (seenKeys[key]) continue;
+        seenKeys[key] = true;
+        overlapping.push(gap);
+    }
+
+    overlapping.sort(function(a, b) {
+        return a.start_utc < b.start_utc ? -1 : (a.start_utc > b.start_utc ? 1 : 0);
+    });
+
+    return overlapping;
+}
+
 function classifyInterestingEvent_(classification, cves, httpSummary, httpMethod, hasPayload) {
     // 1. CVE hits always take top priority
     if (cves.length > 0) {
@@ -461,9 +587,12 @@ function classifyInterestingEvent_(classification, cves, httpSummary, httpMethod
                 break;
             }
         }
+        if (isFuxaHit) {
+            return { reason: 'FUXA-HTTP', priority: 95 };
+        }
         const upperMethod = String(httpMethod || '').toUpperCase();
-        if (isFuxaHit || upperMethod === 'POST' || upperMethod === 'PUT' || upperMethod === 'DELETE') {
-            return { reason: 'FUXA/POST-HTTP', priority: 90 };
+        if (upperMethod === 'POST' || upperMethod === 'PUT' || upperMethod === 'DELETE' || upperMethod === 'PATCH') {
+            return { reason: 'HTTP-WRITE', priority: 85 };
         }
         if (classification === 'malicious') {
             return { reason: 'MALICIOUS-HTTP', priority: 80 };
@@ -491,12 +620,27 @@ function classifyInterestingEvent_(classification, cves, httpSummary, httpMethod
 }
 
 // ============================================================================
-// GOOGLE SHEETS: GREYNOISE_INTERESTING_HITS MAINTENANCE
+// GOOGLE SHEETS: FORMULA INJECTION DEFENSE & GREYNOISE_INTERESTING_HITS SYNC
 // ============================================================================
 
-function syncInterestingToSheet_(events) {
-    const rootFolder = getOrCreateFolder_(null, CONFIG.ROOT_FOLDER_NAME);
-    const reportsFolder = getOrCreateFolder_(rootFolder, CONFIG.REPORTS_FOLDER_NAME);
+/**
+ * Neutralizes spreadsheet formula injection in untrusted string cells.
+ * Keeps numbers and booleans intact.
+ */
+function sanitizeSheetCell_(value) {
+    if (value === null || value === undefined) return '';
+    if (typeof value === 'number' || typeof value === 'boolean') return value;
+    const str = String(value);
+    if (/^[\s\u0000-\u001F]*[=+\-@\t\r]/.test(str)) {
+        return "'" + str;
+    }
+    return str;
+}
+
+function syncInterestingToSheet_(events, folderCache) {
+    const cache = folderCache || {};
+    const rootFolder = getOrCreateFolder_(null, CONFIG.ROOT_FOLDER_NAME, cache);
+    const reportsFolder = getOrCreateFolder_(rootFolder, CONFIG.REPORTS_FOLDER_NAME, cache);
     const ss = getOrCreateSpreadsheet_(reportsFolder, CONFIG.INTERESTING_SHEET_NAME);
     const sheet = ensureSheetHeaders_(ss, CONFIG.INTERESTING_TAB_NAME, INTERESTING_HEADERS);
 
@@ -529,7 +673,18 @@ function syncInterestingToSheet_(events) {
     }
 
     if (rowsToAppend.length > 0) {
-        sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, INTERESTING_HEADERS.length).setValues(rowsToAppend);
+        const sanitizedRows = rowsToAppend.map(function(row) {
+            return row.map(sanitizeSheetCell_);
+        });
+        const startRow = sheet.getLastRow() + 1;
+        const numRows = sanitizedRows.length;
+
+        // Defense-in-depth: enforce plain-text format (@) on text columns while preserving numeric Priority (col 4) and Data Bytes (col 17)
+        sheet.getRange(startRow, 1, numRows, 3).setNumberFormat('@');
+        sheet.getRange(startRow, 5, numRows, 12).setNumberFormat('@');
+        sheet.getRange(startRow, 18, numRows, 3).setNumberFormat('@');
+
+        sheet.getRange(startRow, 1, numRows, INTERESTING_HEADERS.length).setValues(sanitizedRows);
     }
 
     return {
@@ -540,12 +695,42 @@ function syncInterestingToSheet_(events) {
     };
 }
 
-function getOrCreateFolder_(parentFolder, name) {
-    const iter = parentFolder ? parentFolder.getFoldersByName(name) : DriveApp.getFoldersByName(name);
-    if (iter.hasNext()) {
-        return iter.next();
+function folderCacheKey_(parentFolder, name) {
+    const parentId = parentFolder
+        ? (typeof parentFolder.getId === 'function' ? parentFolder.getId() : 'parent')
+        : 'ROOT';
+    return parentId + '/' + name;
+}
+
+function findFolderByName_(parentFolder, name, folderCache) {
+    const cacheKey = folderCache ? folderCacheKey_(parentFolder, name) : '';
+    if (folderCache && folderCache[cacheKey]) {
+        return folderCache[cacheKey];
     }
-    return parentFolder ? parentFolder.createFolder(name) : DriveApp.createFolder(name);
+
+    const iter = parentFolder ? parentFolder.getFoldersByName(name) : DriveApp.getFoldersByName(name);
+    if (!iter.hasNext()) {
+        return null;
+    }
+
+    const folder = iter.next();
+    if (folderCache && folder) {
+        folderCache[cacheKey] = folder;
+    }
+    return folder;
+}
+
+function getOrCreateFolder_(parentFolder, name, folderCache) {
+    const existing = findFolderByName_(parentFolder, name, folderCache);
+    if (existing) {
+        return existing;
+    }
+
+    const created = parentFolder ? parentFolder.createFolder(name) : DriveApp.createFolder(name);
+    if (folderCache && created) {
+        folderCache[folderCacheKey_(parentFolder, name)] = created;
+    }
+    return created;
 }
 
 function getOrCreateSpreadsheet_(folder, name) {
@@ -606,11 +791,24 @@ function buildHtmlEmail_(stats, sheetInfo, periodLabel, startMs, endMs, isTest) 
         ? stats.reasonBreakdown.map(function(r) { return r.key + ': ' + formatInt_(r.count); }).join(' &nbsp;|&nbsp; ')
         : 'No interesting hits during this period';
 
+    const hasGaps = stats.collectionGaps.length > 0;
+    const hasMissingEnrich = stats.missingEnrichmentCount > 0;
+    const coverageStyle = hasGaps
+        ? 'background:#fef2f2;border:1px solid #fecaca;color:#991b1b;'
+        : (hasMissingEnrich
+            ? 'background:#fffbeb;border:1px solid #fde68a;color:#92400e;'
+            : 'background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;');
+    const coverageStatusLabel = hasGaps
+        ? 'WARNING: Collection Gaps Detected'
+        : (hasMissingEnrich ? 'NOTICE: Pending Enrichment' : 'OK: Lossless Coverage');
+
     let html = '';
     html += '<div style="font-family:Arial,Helvetica,sans-serif;color:#1f2937;max-width:1150px;margin:0 auto;line-height:1.45;">';
     html += '<div style="background:#111827;color:#f9fafb;padding:18px 22px;border-radius:8px 8px 0 0;">';
     html += '<h2 style="margin:0;font-size:20px;">GreyNoise Swarm — Daily Digest ' + escapeHtml_(periodLabel) + (isTest ? ' (TEST)' : '') + '</h2>';
-    html += '<div style="font-size:12px;color:#9ca3af;margin-top:4px;">Window: ' + escapeHtml_(rangeText) + ' | Hourly files read: ' + stats.filesRead + ' / ' + stats.hoursExpected + '</div>';
+    html += '<div style="font-size:12px;color:#9ca3af;margin-top:4px;">Window: ' + escapeHtml_(rangeText) +
+        ' | Enriched files: ' + stats.filesRead + ' / ' + stats.hoursExpected +
+        ' | Raw files: ' + stats.rawFilesRead + ' / ' + stats.hoursExpected + '</div>';
     html += '</div>';
 
     html += '<div style="border:1px solid #e5e7eb;border-top:none;padding:18px 22px;border-radius:0 0 8px 8px;background:#ffffff;">';
@@ -623,6 +821,30 @@ function buildHtmlEmail_(stats, sheetInfo, periodLabel, startMs, endMs, isTest) 
     html += kpiCardHtml_('Interesting HTTP', formatInt_(stats.interestingHttpCount), '#0f766e');
     html += kpiCardHtml_('Unique IPs (All)', formatInt_(stats.uniqueIpCount), '#1d4ed8');
     html += '</tr></table>';
+
+    // Enrichment Coverage & Collection Gaps banner
+    html += '<div style="' + coverageStyle + 'border-radius:6px;padding:10px 14px;margin-bottom:14px;font-size:13px;">';
+    html += '<strong>' + escapeHtml_(coverageStatusLabel) + '</strong> &nbsp;|&nbsp; ' +
+        '<strong>Enrichment Coverage:</strong> ' + stats.coveragePercent + '% (' +
+        formatInt_(stats.totalSessions) + ' enriched / ' + formatInt_(stats.rawSessionsCount) + ' raw' +
+        (hasMissingEnrich ? ', <strong>' + formatInt_(stats.missingEnrichmentCount) + ' missing</strong>' : '') + ')' +
+        ' &nbsp;|&nbsp; <strong>Collection Gaps:</strong> ' + formatInt_(stats.collectionGaps.length) +
+        (hasGaps ? ' (est. ' + formatInt_(stats.estimatedMissingFromGaps) + ' missed sessions)' : '');
+    if (hasGaps) {
+        html += '<ul style="margin:6px 0 0 18px;padding:0;font-size:12px;">';
+        const shownGaps = Math.min(5, stats.collectionGaps.length);
+        for (let g = 0; g < shownGaps; g++) {
+            const gap = stats.collectionGaps[g];
+            html += '<li><code>' + escapeHtml_(gap.start_utc) + ' .. ' + escapeHtml_(gap.end_utc) + '</code> — got ' +
+                formatInt_(gap.got_count) + ' / ' + formatInt_(gap.reported_total) +
+                ' (' + escapeHtml_(gap.reason || 'split_limit') + ')</li>';
+        }
+        if (stats.collectionGaps.length > shownGaps) {
+            html += '<li>...and ' + formatInt_(stats.collectionGaps.length - shownGaps) + ' more in <code>collection_gaps.jsonl</code></li>';
+        }
+        html += '</ul>';
+    }
+    html += '</div>';
 
     // Link banner to Interesting Hits Google Sheet
     html += '<div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:6px;padding:10px 14px;margin-bottom:14px;font-size:13px;">' +
@@ -690,9 +912,14 @@ function buildHtmlEmail_(stats, sheetInfo, periodLabel, startMs, endMs, isTest) 
                 ? '#fee2e2;color:#991b1b'
                 : (h.classification === 'suspicious' ? '#fef3c7;color:#92400e' : '#f3f4f6;color:#374151');
 
-            const reasonBadge = h.reason === 'CVE'
-                ? '#991b1b;color:#ffffff'
-                : (h.reason.indexOf('HTTP') !== -1 ? '#0f766e;color:#ffffff' : '#374151;color:#ffffff');
+            let reasonBadge = '#374151;color:#ffffff';
+            if (h.reason === 'CVE') {
+                reasonBadge = '#991b1b;color:#ffffff';
+            } else if (h.reason === 'FUXA-HTTP') {
+                reasonBadge = '#b45309;color:#ffffff';
+            } else if (h.reason.indexOf('HTTP') !== -1) {
+                reasonBadge = '#0f766e;color:#ffffff';
+            }
 
             html += '<tr style="background:' + bg + ';">' +
                 '<td style="padding:6px;border:1px solid #e5e7eb;white-space:nowrap;">' + escapeHtml_(tsFormatted) + '</td>' +
@@ -727,6 +954,10 @@ function buildPlainTextEmail_(stats, sheetInfo, periodLabel, startMs, endMs, isT
             ' - ' + Utilities.formatDate(new Date(endMs), CONFIG.TIMEZONE, 'yyyy-MM-dd HH:mm') + ' (' + CONFIG.TIMEZONE + ')',
         '------------------------------------------------------------',
         'Total sessions: ' + stats.totalSessions + ' (unique IPs: ' + stats.uniqueIpCount + ')',
+        'Enrichment coverage: ' + stats.coveragePercent + '% (' + stats.totalSessions + ' enriched / ' +
+            stats.rawSessionsCount + ' raw; missing: ' + stats.missingEnrichmentCount + ')',
+        'Collection gaps: ' + stats.collectionGaps.length +
+            (stats.collectionGaps.length > 0 ? ' (est. missed: ' + stats.estimatedMissingFromGaps + ')' : ''),
         'Interesting hits: ' + stats.interestingEvents.length + ' (new sheet rows added: ' + sheetInfo.addedCount + ')',
         'Sheet: ' + sheetInfo.url,
         'Classifications: malicious ' + (stats.classCounts.malicious || 0) +
@@ -736,6 +967,19 @@ function buildPlainTextEmail_(stats, sheetInfo, periodLabel, startMs, endMs, isT
         'CVE hits: ' + stats.cveEventsCount + ' | Interesting HTTP requests: ' + stats.interestingHttpCount,
         ''
     ];
+
+    if (stats.collectionGaps.length > 0) {
+        lines.push('COLLECTION GAPS:');
+        for (let g = 0; g < stats.collectionGaps.length; g++) {
+            const gap = stats.collectionGaps[g];
+            lines.push(
+                '  - ' + gap.start_utc + ' .. ' + gap.end_utc +
+                ' | got ' + gap.got_count + ' / ' + gap.reported_total +
+                ' | reason: ' + (gap.reason || 'split_limit')
+            );
+        }
+        lines.push('');
+    }
 
     if (stats.topCves.length > 0) {
         lines.push('CVEs: ' + stats.topCves.map(function(x) { return x.key + ' (' + x.count + ')'; }).join(', '));
@@ -857,19 +1101,44 @@ function listUtcHourKeysInRange_(startMs, endMs) {
     return keys;
 }
 
-function findHourlyJsonlFile_(baseFolder, hourKey) {
+function findHourlyJsonlFile_(baseFolder, hourKey, folderCache) {
     const match = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})$/.exec(String(hourKey || ''));
     if (!match) return null;
 
-    const yIter = baseFolder.getFoldersByName(match[1]);
-    if (!yIter.hasNext()) return null;
-    const mIter = yIter.next().getFoldersByName(match[2]);
-    if (!mIter.hasNext()) return null;
-    const dIter = mIter.next().getFoldersByName(match[3]);
-    if (!dIter.hasNext()) return null;
+    const yFolder = findFolderByName_(baseFolder, match[1], folderCache);
+    if (!yFolder) return null;
+    const mFolder = findFolderByName_(yFolder, match[2], folderCache);
+    if (!mFolder) return null;
+    const dFolder = findFolderByName_(mFolder, match[3], folderCache);
+    if (!dFolder) return null;
 
-    const fIter = dIter.next().getFilesByName(hourKey + '.jsonl');
+    const fIter = dFolder.getFilesByName(hourKey + '.jsonl');
     return fIter.hasNext() ? fIter.next() : null;
+}
+
+function extractRawEventId_(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    if (obj.event_meta && obj.event_meta.event_id) {
+        return String(obj.event_meta.event_id).trim();
+    }
+    const id = obj._id || obj.id || obj.session_id || '';
+    return id ? String(id).trim() : '';
+}
+
+function extractRawTimestampMs_(obj) {
+    if (!obj || typeof obj !== 'object') return null;
+    const candidates = [
+        obj.event_meta && obj.event_meta.timestamp_utc,
+        obj.firstPacket,
+        obj['@timestamp'],
+        obj.timestamp,
+        obj.lastPacket
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+        const ms = parseTimestampMs_(candidates[i]);
+        if (ms !== null) return ms;
+    }
+    return null;
 }
 
 function parseTimestampMs_(val) {
@@ -884,6 +1153,22 @@ function parseTimestampMs_(val) {
     }
     const ms = new Date(str).getTime();
     return isNaN(ms) ? null : ms;
+}
+
+function uniqueSortedStrings_(arr) {
+    if (!Array.isArray(arr)) return [];
+    const seen = {};
+    const out = [];
+    for (let i = 0; i < arr.length; i++) {
+        if (!arr[i]) continue;
+        const s = String(arr[i]);
+        if (!seen[s]) {
+            seen[s] = true;
+            out.push(s);
+        }
+    }
+    out.sort();
+    return out;
 }
 
 function incrementMap_(map, key) {
@@ -920,4 +1205,47 @@ function escapeHtml_(str) {
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+        CONFIG: CONFIG,
+        INTERESTING_HEADERS: INTERESTING_HEADERS,
+        testDailyDigestLast24h: testDailyDigestLast24h,
+        sendYesterdayDigest: sendYesterdayDigest,
+        installDigestTrigger: installDigestTrigger,
+        removeDigestTrigger: removeDigestTrigger,
+        runDigestAndSheetForRange_: runDigestAndSheetForRange_,
+        collectDigestAndInteresting_: collectDigestAndInteresting_,
+        measureRawCoverage_: measureRawCoverage_,
+        loadCollectionGapsInRange_: loadCollectionGapsInRange_,
+        classifyInterestingEvent_: classifyInterestingEvent_,
+        sanitizeSheetCell_: sanitizeSheetCell_,
+        syncInterestingToSheet_: syncInterestingToSheet_,
+        folderCacheKey_: folderCacheKey_,
+        findFolderByName_: findFolderByName_,
+        getOrCreateFolder_: getOrCreateFolder_,
+        getOrCreateSpreadsheet_: getOrCreateSpreadsheet_,
+        ensureSheetHeaders_: ensureSheetHeaders_,
+        getExistingSheetIds_: getExistingSheetIds_,
+        buildHtmlEmail_: buildHtmlEmail_,
+        buildPlainTextEmail_: buildPlainTextEmail_,
+        kpiCardHtml_: kpiCardHtml_,
+        renderTopListHtml_: renderTopListHtml_,
+        resolveRecipientEmail_: resolveRecipientEmail_,
+        getYesterdayBoundsInTimezone_: getYesterdayBoundsInTimezone_,
+        getLocalMidnightUtcMs_: getLocalMidnightUtcMs_,
+        listUtcHourKeysInRange_: listUtcHourKeysInRange_,
+        findHourlyJsonlFile_: findHourlyJsonlFile_,
+        extractRawEventId_: extractRawEventId_,
+        extractRawTimestampMs_: extractRawTimestampMs_,
+        parseTimestampMs_: parseTimestampMs_,
+        uniqueSortedStrings_: uniqueSortedStrings_,
+        incrementMap_: incrementMap_,
+        topEntries_: topEntries_,
+        truncate_: truncate_,
+        formatInt_: formatInt_,
+        pad2_: pad2_,
+        escapeHtml_: escapeHtml_
+    };
 }

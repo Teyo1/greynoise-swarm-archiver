@@ -1,0 +1,59 @@
+name: CI & Secret Scan
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Node.js Unit Tests & Static Checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Check Apps Script syntax (V8 JS)
+        run: npm run lint:syntax
+
+      - name: Validate JSON sample & English purity
+        run: |
+          node -e "
+            const fs = require('fs');
+            JSON.parse(fs.readFileSync('examples/enriched_sample.json', 'utf8'));
+            for (const file of ['README.md', 'collector/Code.gs', 'daily-digest/Code.gs', 'examples/enriched_sample.json']) {
+              const text = fs.readFileSync(file, 'utf8');
+              if (/[\u00e4\u00f6\u00e5\u00c4\u00d6\u00c5]/.test(text)) {
+                throw new Error('Non-English Nordic characters found in ' + file);
+              }
+            }
+          "
+
+      - name: Run unit test suite
+        run: npm test
+
+  secrets:
+    name: Gitleaks Secret Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml

@@ -1,18 +1,19 @@
 /**
- * GreyNoise Swarm Archive v3.1 — 100% Lossless Collection, Hourly JSONL Archive & Full Enrichment
+ * GreyNoise Swarm Archive v1.1.0 (Schema v3.1) — 100% Lossless Collection, Gap Tracking & Enrichment
  *
  * Folder structure (symmetrical UTC hourly layout):
  *   GreyNoise Swarm Archive/
  *     01_Raw/YYYY/MM/DD/YYYY-MM-DD_HH.jsonl
  *     02_Enriched/YYYY/MM/DD/YYYY-MM-DD_HH.jsonl
+ *     03_Reports/collection_gaps.jsonl
  *
  * Note: The interesting hits spreadsheet (03_Reports/GreyNoise_Interesting_Hits)
  * and daily digest email are handled in the separate daily-digest project.
  */
 
 const CONFIG = {
-    // 1. REQUIRED: Set your GreyNoise account API key
-    API_KEY: 'YOUR_GREYNOISE_API_KEY_HERE',
+    // 1. API KEY STORAGE (stored in Apps Script Project Settings -> Script Properties, never in code)
+    API_KEY_PROP_NAME: 'GREYNOISE_API_KEY',
 
     // 2. START TIME & PROFILE FILTERING
     // Set your collection start timestamp in UTC ISO format (e.g., '2026-01-01T00:00:00Z')
@@ -24,6 +25,8 @@ const CONFIG = {
     ROOT_FOLDER_NAME: 'GreyNoise Swarm Archive',
     RAW_FOLDER_NAME: '01_Raw',
     ENRICHED_FOLDER_NAME: '02_Enriched',
+    REPORTS_FOLDER_NAME: '03_Reports',
+    GAPS_LOG_FILENAME: 'collection_gaps.jsonl',
 
     // 4. GREYNOISE v3 API & 100% COLLECTION SETTINGS
     SESSIONS_API_URL: 'https://api.greynoise.io/v3/sessions',
@@ -33,11 +36,14 @@ const CONFIG = {
 
     PAGE_SIZE: 100,             // Requested page size (if API caps responses, automatic splitting captures the rest)
     FETCH_BLOCK_MINUTES: 15,    // Chronological fetch block size (saved to Drive block by block)
-    OVERLAP_MINUTES: 10,        // Backward overlap for delayed PCAP ingestion batches (idempotent)
+    // Backward overlap for delayed PCAP ingestion batches (idempotent).
+    // Calibrate from the P99.9 of event_meta.ingest_delay_ms observed in your archive rather than guessing.
+    OVERLAP_MINUTES: 20,
     MIN_SPLIT_WINDOW_MS: 100,   // Minimum time-window split granularity (100 ms)
     MAX_SPLIT_FANOUT: 12,       // Maximum sub-windows created when splitting an oversized window
     MAX_SPLIT_DEPTH: 10,        // Maximum recursive split depth per block
-    MAX_RUNTIME_MS: 240000,     // 4-minute safety budget (Google Apps Script hard limit is 6 minutes)
+    MAX_COLLECT_RUNTIME_MS: 180000, // 3-minute sub-budget for raw collection inside collectAndEnrich()
+    MAX_RUNTIME_MS: 270000,     // 4.5-minute total safety budget (Apps Script hard limit is 6 minutes)
 
     // Session detail fetch (/v3/sessions/{id}):
     // 'payload_only' = fetches full session details whenever payload data exists (recommended)
@@ -53,9 +59,8 @@ const CONFIG = {
     // 5. ENRICHMENT WINDOW
     ENRICH_LOOKBACK_HOURS: 6,   // Number of recent UTC hours checked during each enrichment run
 
-    // 6. TRIGGER INTERVALS (allowed minute values: 1, 5, 10, 15, 30, or >= 60 for hourly)
-    RAW_POLL_MINUTES: 10,
-    ENRICH_POLL_MINUTES: 15
+    // 6. UNIFIED TRIGGER INTERVAL (allowed minute values: 1, 5, 10, 15, 30, or >= 60 for hourly)
+    PIPELINE_POLL_MINUTES: 10
 };
 
 const WATERMARK_PROP_KEY = 'GN_SWARM_RAW_WATERMARK_MS_V3';
@@ -65,11 +70,29 @@ const WATERMARK_PROP_KEY = 'GN_SWARM_RAW_WATERMARK_MS_V3';
 // ============================================================================
 
 /**
+ * Optional helper to store your GreyNoise API key in Script Properties.
+ * Recommended alternative: Project Settings -> Script Properties -> GREYNOISE_API_KEY.
+ */
+function setApiKey(apiKey) {
+    const cleaned = String(apiKey || '').trim();
+    if (!cleaned || cleaned === 'YOUR_GREYNOISE_API_KEY_HERE') {
+        throw new Error(
+            'Provide a valid API key to setApiKey(apiKey), or set ' +
+            (CONFIG.API_KEY_PROP_NAME || 'GREYNOISE_API_KEY') +
+            ' in Apps Script Project Settings -> Script Properties.'
+        );
+    }
+    const propName = CONFIG.API_KEY_PROP_NAME || 'GREYNOISE_API_KEY';
+    PropertiesService.getScriptProperties().setProperty(propName, cleaned);
+    Logger.log('Saved API key to Script Properties under "' + propName + '" (length: ' + cleaned.length + ' chars).');
+}
+
+/**
  * 1. Verifies API key connectivity against both the Community and Sessions APIs.
  */
 function testApiKey() {
     const apiKey = getCleanApiKey_();
-    Logger.log('API key length: ' + apiKey.length + ' chars (prefix: ' + apiKey.slice(0, 4) + '...)');
+    Logger.log('API key loaded from Script Properties (length: ' + apiKey.length + ' chars).');
 
     const commRes = executeGreyNoiseGet_(CONFIG.COMMUNITY_API_URL + '/8.8.8.8', 2);
     Logger.log('[Community API] HTTP ' + commRes.code + ' => ' + (commRes.text || '').slice(0, 220));
@@ -84,17 +107,39 @@ function testApiKey() {
 }
 
 /**
- * 2. Runs the entire pipeline at once (100% raw collection -> hourly enrichment).
+ * 2. Runs the combined collection + enrichment pipeline under a single lock.
+ * Used by the unified scheduled trigger to eliminate lock starvation.
  */
-function runFullPipeline() {
-    Logger.log('=== Starting test run (v3.1, 100% collection + hourly enrichment) ===');
-    collectRawSessions();
-    enrichSessions();
-    Logger.log('=== Test run complete ===');
+function collectAndEnrich() {
+    return withScriptLock_('collectAndEnrich', function() {
+        const runStartMs = Date.now();
+        const folderCache = {};
+        const collectDeadlineMs = runStartMs + Math.min(CONFIG.MAX_COLLECT_RUNTIME_MS, CONFIG.MAX_RUNTIME_MS);
+        const totalDeadlineMs = runStartMs + CONFIG.MAX_RUNTIME_MS;
+
+        runRawCollection_(runStartMs, collectDeadlineMs, folderCache);
+
+        if (Date.now() >= totalDeadlineMs) {
+            Logger.log('Enrichment skipped: total runtime budget exhausted after raw collection.');
+            return;
+        }
+
+        const hourKeys = getRecentHourKeysUtc_(CONFIG.ENRICH_LOOKBACK_HOURS);
+        enrichSpecificHourKeys_(hourKeys, totalDeadlineMs, folderCache);
+    });
 }
 
 /**
- * 3. Resets the collection watermark back to ONLY_AFTER_UTC.
+ * 3. Runs the full pipeline manually (alias for collectAndEnrich).
+ */
+function runFullPipeline() {
+    Logger.log('=== Starting full pipeline run (v1.1.0 / schema v3.1) ===');
+    collectAndEnrich();
+    Logger.log('=== Full pipeline run complete ===');
+}
+
+/**
+ * 4. Resets the collection watermark back to ONLY_AFTER_UTC.
  * Use this only if you want to re-collect all sessions from the configured start timestamp.
  */
 function resetWatermark() {
@@ -103,181 +148,26 @@ function resetWatermark() {
 }
 
 /**
- * PHASE 1: Fetches 100% of new sessions (with automatic time-window splitting)
+ * Standalone PHASE 1: Fetches 100% of new sessions (with automatic time-window splitting)
  * and saves them into hourly files: 01_Raw/YYYY/MM/DD/YYYY-MM-DD_HH.jsonl
  */
 function collectRawSessions() {
     return withScriptLock_('collectRawSessions', function() {
-        getCleanApiKey_();
         const runStartMs = Date.now();
-        const nowMs = runStartMs;
-        const cutoffMs = parseIsoToMs_(CONFIG.ONLY_AFTER_UTC);
-
-        if (cutoffMs !== null && cutoffMs >= nowMs) {
-            Logger.log('Raw collection: ONLY_AFTER_UTC (' + CONFIG.ONLY_AFTER_UTC + ') is in the future, waiting.');
-            return;
-        }
-
-        const props = PropertiesService.getScriptProperties();
-        const savedWatermarkRaw = props.getProperty(WATERMARK_PROP_KEY);
-        const savedWatermarkMs = savedWatermarkRaw ? Number(savedWatermarkRaw) : null;
-        const overlapMs = Math.max(0, Number(CONFIG.OVERLAP_MINUTES) || 0) * 60000;
-
-        let fetchStartMs;
-        if (savedWatermarkMs && !isNaN(savedWatermarkMs)) {
-            fetchStartMs = savedWatermarkMs - overlapMs;
-            if (cutoffMs !== null && fetchStartMs < cutoffMs) {
-                fetchStartMs = cutoffMs;
-            }
-        } else {
-            fetchStartMs = cutoffMs !== null ? cutoffMs : (nowMs - 3600000);
-        }
-
-        if (fetchStartMs >= nowMs) {
-            Logger.log('Raw collection: no new time window to fetch.');
-            return;
-        }
-
-        const rootFolder = getOrCreateFolder_(null, CONFIG.ROOT_FOLDER_NAME);
-        const rawFolder = getOrCreateFolder_(rootFolder, CONFIG.RAW_FOLDER_NAME);
-
-        const blockMs = Math.max(1, Number(CONFIG.FETCH_BLOCK_MINUTES) || 15) * 60000;
-        const hourIndexCache = {};
-
-        let totalAdded = 0;
-        let totalSkippedOld = 0;
-        let totalSkippedProfile = 0;
-        let totalSkippedDup = 0;
-        let totalDetailFetches = 0;
-        let totalApiCalls = 0;
-        let totalReportedInBlocks = 0;
-        let blocksCompleted = 0;
-        let stoppedByBudget = false;
-        let lastCompletedEndMs = savedWatermarkMs || fetchStartMs;
-
-        let cursorStartMs = fetchStartMs;
-
-        while (cursorStartMs < nowMs) {
-            if (Date.now() - runStartMs > CONFIG.MAX_RUNTIME_MS) {
-                stoppedByBudget = true;
-                break;
-            }
-
-            const cursorEndMs = Math.min(nowMs, cursorStartMs + blockMs);
-            const blockResult = fetchAllSessionsInWindow_(cursorStartMs, cursorEndMs, runStartMs);
-            totalApiCalls += blockResult.apiCalls;
-            if (blockResult.initialTotal !== null) {
-                totalReportedInBlocks += blockResult.initialTotal;
-            }
-
-            const newEntriesByHour = {};
-            const sessions = blockResult.sessions;
-
-            for (let i = 0; i < sessions.length; i++) {
-                let item = sessions[i];
-                if (!item || typeof item !== 'object') continue;
-
-                const eventId = extractEventId_(item);
-                if (!eventId) continue;
-
-                const tsMs = extractEventTimestampMs_(item);
-                if (cutoffMs !== null && tsMs !== null && tsMs < cutoffMs) {
-                    totalSkippedOld++;
-                    continue;
-                }
-
-                const profileName = extractProfileName_(item);
-                if (!isProfileAllowed_(profileName)) {
-                    totalSkippedProfile++;
-                    continue;
-                }
-
-                const validMs = tsMs !== null ? tsMs : cursorStartMs;
-                const hourKey = formatHourKeyUtc_(validMs);
-
-                if (!hourIndexCache[hourKey]) {
-                    hourIndexCache[hourKey] = readHourlyJsonlIndex_(rawFolder, hourKey);
-                }
-
-                if (hourIndexCache[hourKey].ids[eventId]) {
-                    totalSkippedDup++;
-                    continue;
-                }
-
-                const shouldFetchDetail =
-                    CONFIG.DETAIL_FETCH_MODE === 'all' ||
-                    (CONFIG.DETAIL_FETCH_MODE === 'payload_only' && hasPayloadData_(item));
-
-                if (
-                    shouldFetchDetail &&
-                    totalDetailFetches < CONFIG.MAX_DETAIL_FETCHES_PER_RUN &&
-                    (Date.now() - runStartMs) <= CONFIG.MAX_RUNTIME_MS
-                ) {
-                    totalDetailFetches++;
-                    const detailed = fetchSessionDetailById_(eventId);
-                    if (detailed && typeof detailed === 'object') {
-                        item = Object.assign({}, item, detailed);
-                    }
-                }
-
-                const line = serializeSingleLineJson_(item);
-                if (!line) continue;
-
-                if (!newEntriesByHour[hourKey]) {
-                    newEntriesByHour[hourKey] = [];
-                }
-                newEntriesByHour[hourKey].push({
-                    id: eventId,
-                    tsMs: validMs,
-                    line: line
-                });
-
-                hourIndexCache[hourKey].ids[eventId] = true;
-                totalAdded++;
-            }
-
-            // Persist this block's new lines to Drive immediately (grouped by UTC hour)
-            const updatedHours = Object.keys(newEntriesByHour);
-            for (let h = 0; h < updatedHours.length; h++) {
-                const hk = updatedHours[h];
-                mergeAndWriteHourlyJsonl_(rawFolder, hk, newEntriesByHour[hk]);
-            }
-
-            if (!blockResult.completed) {
-                stoppedByBudget = true;
-                break;
-            }
-
-            blocksCompleted++;
-            lastCompletedEndMs = cursorEndMs;
-            props.setProperty(WATERMARK_PROP_KEY, String(lastCompletedEndMs));
-            cursorStartMs = cursorEndMs;
-        }
-
-        Logger.log(
-            'Raw collection complete | Window: ' + new Date(fetchStartMs).toISOString() + ' .. ' + new Date(lastCompletedEndMs).toISOString() +
-            ' | Blocks: ' + blocksCompleted +
-            ' | API calls: ' + totalApiCalls +
-            ' | API reported total: ' + totalReportedInBlocks +
-            ' | Added new: ' + totalAdded +
-            ' | Detail fetches: ' + totalDetailFetches +
-            ' | Skipped old: ' + totalSkippedOld +
-            ' | Skipped profile: ' + totalSkippedProfile +
-            ' | Skipped duplicates: ' + totalSkippedDup +
-            (stoppedByBudget ? ' | NOTE: Runtime budget reached; resuming from watermark on next run.' : '')
-        );
+        const deadlineMs = runStartMs + CONFIG.MAX_RUNTIME_MS;
+        return runRawCollection_(runStartMs, deadlineMs, {});
     });
 }
 
 /**
- * PHASE 2: Enriches recent hourly raw JSONL files into the unified v3.0 schema
+ * Standalone PHASE 2: Enriches recent hourly raw JSONL files into the unified v3.1 schema
  * under matching hourly paths: 02_Enriched/YYYY/MM/DD/YYYY-MM-DD_HH.jsonl
  */
 function enrichSessions() {
     return withScriptLock_('enrichSessions', function() {
-        const runStartMs = Date.now();
+        const deadlineMs = Date.now() + CONFIG.MAX_RUNTIME_MS;
         const hourKeys = getRecentHourKeysUtc_(CONFIG.ENRICH_LOOKBACK_HOURS);
-        enrichSpecificHourKeys_(hourKeys, runStartMs);
+        return enrichSpecificHourKeys_(hourKeys, deadlineMs, {});
     });
 }
 
@@ -286,25 +176,26 @@ function enrichSessions() {
  */
 function enrichFullArchive() {
     return withScriptLock_('enrichFullArchive', function() {
-        const runStartMs = Date.now();
-        const rootFolder = getOrCreateFolder_(null, CONFIG.ROOT_FOLDER_NAME);
-        const rawFolder = getOrCreateFolder_(rootFolder, CONFIG.RAW_FOLDER_NAME);
+        const deadlineMs = Date.now() + CONFIG.MAX_RUNTIME_MS;
+        const folderCache = {};
+        const rootFolder = getOrCreateFolder_(null, CONFIG.ROOT_FOLDER_NAME, folderCache);
+        const rawFolder = getOrCreateFolder_(rootFolder, CONFIG.RAW_FOLDER_NAME, folderCache);
         const allHours = collectAllHourKeysInFolder_(rawFolder);
-        enrichSpecificHourKeys_(allHours, runStartMs);
+        return enrichSpecificHourKeys_(allHours, deadlineMs, folderCache);
     });
 }
 
 /**
- * Installs automated time-based triggers for raw collection (10 min) and enrichment (15 min).
+ * Installs a single unified time-based trigger for collectAndEnrich() (default every 10 min)
+ * so raw collection and enrichment never contend for the script lock.
  */
 function installTriggers() {
     removeTriggers();
-    createIntervalTrigger_('collectRawSessions', CONFIG.RAW_POLL_MINUTES);
-    createIntervalTrigger_('enrichSessions', CONFIG.ENRICH_POLL_MINUTES);
+    createIntervalTrigger_('collectAndEnrich', CONFIG.PIPELINE_POLL_MINUTES);
 
     Logger.log(
-        'Triggers installed | Raw collection: ' + CONFIG.RAW_POLL_MINUTES + ' min | ' +
-        'Enrichment: ' + CONFIG.ENRICH_POLL_MINUTES + ' min.'
+        'Unified trigger installed | collectAndEnrich every ' +
+        CONFIG.PIPELINE_POLL_MINUTES + ' min.'
     );
 }
 
@@ -320,7 +211,7 @@ function removeTriggers() {
 }
 
 function createIntervalTrigger_(handlerName, minutes) {
-    const mins = Number(minutes) || 15;
+    const mins = Number(minutes) || 10;
     const builder = ScriptApp.newTrigger(handlerName).timeBased();
     if (mins >= 60) {
         const hours = Math.max(1, Math.round(mins / 60));
@@ -328,7 +219,7 @@ function createIntervalTrigger_(handlerName, minutes) {
         return;
     }
     const allowed = [1, 5, 10, 15, 30];
-    let chosen = 15;
+    let chosen = 10;
     for (let i = 0; i < allowed.length; i++) {
         if (allowed[i] >= mins) {
             chosen = allowed[i];
@@ -340,18 +231,207 @@ function createIntervalTrigger_(handlerName, minutes) {
 }
 
 // ============================================================================
+// CORE RAW COLLECTION WORKER
+// ============================================================================
+
+function runRawCollection_(runStartMs, deadlineMs, folderCache) {
+    getCleanApiKey_();
+    const nowMs = runStartMs;
+    const cutoffMs = parseIsoToMs_(CONFIG.ONLY_AFTER_UTC);
+
+    if (cutoffMs !== null && cutoffMs >= nowMs) {
+        Logger.log('Raw collection: ONLY_AFTER_UTC (' + CONFIG.ONLY_AFTER_UTC + ') is in the future, waiting.');
+        return { added: 0, gapsRecorded: 0 };
+    }
+
+    const props = PropertiesService.getScriptProperties();
+    const savedWatermarkRaw = props.getProperty(WATERMARK_PROP_KEY);
+    const savedWatermarkMs = savedWatermarkRaw ? Number(savedWatermarkRaw) : null;
+    const overlapMs = Math.max(0, Number(CONFIG.OVERLAP_MINUTES) || 0) * 60000;
+
+    let fetchStartMs;
+    if (savedWatermarkMs && !isNaN(savedWatermarkMs)) {
+        fetchStartMs = savedWatermarkMs - overlapMs;
+        if (cutoffMs !== null && fetchStartMs < cutoffMs) {
+            fetchStartMs = cutoffMs;
+        }
+    } else {
+        fetchStartMs = cutoffMs !== null ? cutoffMs : (nowMs - 3600000);
+    }
+
+    if (fetchStartMs >= nowMs) {
+        Logger.log('Raw collection: no new time window to fetch.');
+        return { added: 0, gapsRecorded: 0 };
+    }
+
+    const cache = folderCache || {};
+    const rootFolder = getOrCreateFolder_(null, CONFIG.ROOT_FOLDER_NAME, cache);
+    const rawFolder = getOrCreateFolder_(rootFolder, CONFIG.RAW_FOLDER_NAME, cache);
+
+    const blockMs = Math.max(1, Number(CONFIG.FETCH_BLOCK_MINUTES) || 15) * 60000;
+    const hourIndexCache = {};
+
+    let totalAdded = 0;
+    let totalSkippedOld = 0;
+    let totalSkippedProfile = 0;
+    let totalSkippedDup = 0;
+    let totalDetailFetches = 0;
+    let totalApiCalls = 0;
+    let totalReportedInBlocks = 0;
+    let blocksCompleted = 0;
+    let stoppedByBudget = false;
+    let lastCompletedEndMs = savedWatermarkMs || fetchStartMs;
+    const allGaps = [];
+
+    let cursorStartMs = fetchStartMs;
+
+    while (cursorStartMs < nowMs) {
+        if (Date.now() > deadlineMs) {
+            stoppedByBudget = true;
+            break;
+        }
+
+        const cursorEndMs = Math.min(nowMs, cursorStartMs + blockMs);
+        const blockResult = fetchAllSessionsInWindow_(cursorStartMs, cursorEndMs, deadlineMs);
+        totalApiCalls += blockResult.apiCalls;
+        if (blockResult.initialTotal !== null) {
+            totalReportedInBlocks += blockResult.initialTotal;
+        }
+        if (Array.isArray(blockResult.gaps) && blockResult.gaps.length > 0) {
+            for (let g = 0; g < blockResult.gaps.length; g++) {
+                allGaps.push(blockResult.gaps[g]);
+            }
+        }
+
+        const newEntriesByHour = {};
+        const pendingIdsByHour = {};
+        const sessions = blockResult.sessions;
+
+        for (let i = 0; i < sessions.length; i++) {
+            let item = sessions[i];
+            if (!item || typeof item !== 'object') continue;
+
+            const eventId = extractEventId_(item);
+            if (!eventId) continue;
+
+            const tsMs = extractEventTimestampMs_(item);
+            if (cutoffMs !== null && tsMs !== null && tsMs < cutoffMs) {
+                totalSkippedOld++;
+                continue;
+            }
+
+            const profileName = extractProfileName_(item);
+            if (!isProfileAllowed_(profileName)) {
+                totalSkippedProfile++;
+                continue;
+            }
+
+            const validMs = tsMs !== null ? tsMs : cursorStartMs;
+            const hourKey = formatHourKeyUtc_(validMs);
+
+            if (!hourIndexCache[hourKey]) {
+                hourIndexCache[hourKey] = readHourlyJsonlIndex_(rawFolder, hourKey, cache);
+            }
+            if (!pendingIdsByHour[hourKey]) {
+                pendingIdsByHour[hourKey] = {};
+            }
+
+            if (hourIndexCache[hourKey].ids[eventId] || pendingIdsByHour[hourKey][eventId]) {
+                totalSkippedDup++;
+                continue;
+            }
+
+            const shouldFetchDetail =
+                CONFIG.DETAIL_FETCH_MODE === 'all' ||
+                (CONFIG.DETAIL_FETCH_MODE === 'payload_only' && hasPayloadData_(item));
+
+            if (
+                shouldFetchDetail &&
+                totalDetailFetches < CONFIG.MAX_DETAIL_FETCHES_PER_RUN &&
+                Date.now() <= deadlineMs
+            ) {
+                totalDetailFetches++;
+                const detailed = fetchSessionDetailById_(eventId);
+                if (detailed && typeof detailed === 'object') {
+                    item = Object.assign({}, item, detailed);
+                }
+            }
+
+            const line = serializeSingleLineJson_(item);
+            if (!line) continue;
+
+            if (!newEntriesByHour[hourKey]) {
+                newEntriesByHour[hourKey] = [];
+            }
+            newEntriesByHour[hourKey].push({
+                id: eventId,
+                tsMs: validMs,
+                line: line
+            });
+
+            pendingIdsByHour[hourKey][eventId] = true;
+            totalAdded++;
+        }
+
+        // Persist this block's new lines to Drive immediately using the in-memory index cache
+        const updatedHours = Object.keys(newEntriesByHour);
+        for (let h = 0; h < updatedHours.length; h++) {
+            const hk = updatedHours[h];
+            mergeAndWriteHourlyJsonl_(rawFolder, hk, newEntriesByHour[hk], hourIndexCache[hk], cache);
+        }
+
+        if (!blockResult.completed) {
+            stoppedByBudget = true;
+            break;
+        }
+
+        blocksCompleted++;
+        lastCompletedEndMs = cursorEndMs;
+        props.setProperty(WATERMARK_PROP_KEY, String(lastCompletedEndMs));
+        cursorStartMs = cursorEndMs;
+    }
+
+    let gapsWritten = 0;
+    if (allGaps.length > 0) {
+        gapsWritten = appendCollectionGaps_(rootFolder, allGaps, cache);
+    }
+
+    Logger.log(
+        'Raw collection complete | Window: ' + new Date(fetchStartMs).toISOString() + ' .. ' + new Date(lastCompletedEndMs).toISOString() +
+        ' | Blocks: ' + blocksCompleted +
+        ' | API calls: ' + totalApiCalls +
+        ' | API reported total: ' + totalReportedInBlocks +
+        ' | Added new: ' + totalAdded +
+        ' | Detail fetches: ' + totalDetailFetches +
+        ' | Skipped old: ' + totalSkippedOld +
+        ' | Skipped profile: ' + totalSkippedProfile +
+        ' | Skipped duplicates: ' + totalSkippedDup +
+        ' | Collection gaps: ' + allGaps.length + (gapsWritten > 0 ? ' (new logged: ' + gapsWritten + ')' : '') +
+        (stoppedByBudget ? ' | NOTE: Runtime budget reached; resuming from watermark on next run.' : '')
+    );
+
+    return {
+        added: totalAdded,
+        gapsRecorded: allGaps.length,
+        gapsWritten: gapsWritten,
+        stoppedByBudget: stoppedByBudget
+    };
+}
+
+// ============================================================================
 // 100% SESSION FETCHING (PAGINATION + AUTOMATIC TIME-WINDOW SPLITTING)
 // ============================================================================
 
-function fetchAllSessionsInWindow_(windowStartMs, windowEndMs, runStartMs) {
+function fetchAllSessionsInWindow_(windowStartMs, windowEndMs, deadlineMs) {
     const collectedById = {};
     const stack = [{ startMs: windowStartMs, endMs: windowEndMs, depth: 0 }];
+    const gaps = [];
     let apiCalls = 0;
     let initialTotal = null;
     let completed = true;
 
     while (stack.length > 0) {
-        if (Date.now() - runStartMs > CONFIG.MAX_RUNTIME_MS) {
+        if (Date.now() > deadlineMs) {
             completed = false;
             break;
         }
@@ -361,7 +441,7 @@ function fetchAllSessionsInWindow_(windowStartMs, windowEndMs, runStartMs) {
 
         const startIso = new Date(w.startMs).toISOString();
         const endIso = new Date(w.endMs).toISOString();
-        const res = fetchSessionsPageWithPagination_(startIso, endIso, runStartMs);
+        const res = fetchSessionsPageWithPagination_(startIso, endIso, deadlineMs);
         apiCalls += res.apiCalls;
 
         if (initialTotal === null && res.total !== null) {
@@ -386,33 +466,47 @@ function fetchAllSessionsInWindow_(windowStartMs, windowEndMs, runStartMs) {
         const span = w.endMs - w.startMs;
 
         // If the API reported more sessions than it returned, recursively split the window
-        if (
-            reportedTotal !== null &&
-            reportedTotal > gotCount &&
-            span > CONFIG.MIN_SPLIT_WINDOW_MS &&
-            w.depth < CONFIG.MAX_SPLIT_DEPTH
-        ) {
-            let numChunks = 2;
-            if (gotCount > 0) {
-                numChunks = Math.ceil((reportedTotal / gotCount) * 1.35);
-            }
-            numChunks = Math.min(CONFIG.MAX_SPLIT_FANOUT, Math.max(2, numChunks));
-
-            for (let c = numChunks - 1; c >= 0; c--) {
-                const subStart = Math.floor(w.startMs + (span * c) / numChunks);
-                const subEnd = (c === numChunks - 1)
-                    ? w.endMs
-                    : Math.floor(w.startMs + (span * (c + 1)) / numChunks);
-
-                if (subEnd > subStart) {
-                    stack.push({ startMs: subStart, endMs: subEnd, depth: w.depth + 1 });
+        if (reportedTotal !== null && reportedTotal > gotCount) {
+            const canSplit = span > CONFIG.MIN_SPLIT_WINDOW_MS && w.depth < CONFIG.MAX_SPLIT_DEPTH;
+            if (canSplit) {
+                let numChunks = 2;
+                if (gotCount > 0) {
+                    numChunks = Math.ceil((reportedTotal / gotCount) * 1.35);
                 }
+                numChunks = Math.min(CONFIG.MAX_SPLIT_FANOUT, Math.max(2, numChunks));
+
+                for (let c = numChunks - 1; c >= 0; c--) {
+                    const subStart = Math.floor(w.startMs + (span * c) / numChunks);
+                    const subEnd = (c === numChunks - 1)
+                        ? w.endMs
+                        : Math.floor(w.startMs + (span * (c + 1)) / numChunks);
+
+                    if (subEnd > subStart) {
+                        stack.push({ startMs: subStart, endMs: subEnd, depth: w.depth + 1 });
+                    }
+                }
+            } else {
+                // Record unresolvable burst gap without deadlocking the watermark
+                const reason = (span <= CONFIG.MIN_SPLIT_WINDOW_MS && w.depth >= CONFIG.MAX_SPLIT_DEPTH)
+                    ? 'min_window_and_max_depth'
+                    : (span <= CONFIG.MIN_SPLIT_WINDOW_MS ? 'min_window_reached' : 'max_depth_reached');
+                const estimatedMissing = Math.max(0, reportedTotal - gotCount);
+                gaps.push({
+                    start_utc: startIso,
+                    end_utc: endIso,
+                    got_count: gotCount,
+                    reported_total: reportedTotal,
+                    estimated_missing: estimatedMissing,
+                    reason: reason,
+                    depth: w.depth,
+                    span_ms: span,
+                    detected_at_utc: new Date().toISOString()
+                });
+                Logger.log(
+                    'Warning: collection gap recorded (' + reason + ') between ' + startIso + ' .. ' + endIso +
+                    ' (fetched ' + gotCount + ' / ' + reportedTotal + ', estimated missing: ' + estimatedMissing + ').'
+                );
             }
-        } else if (reportedTotal !== null && reportedTotal > gotCount && w.depth >= CONFIG.MAX_SPLIT_DEPTH) {
-            Logger.log(
-                'Warning: max split depth reached for window ' + startIso + ' .. ' + endIso +
-                ' (fetched ' + gotCount + ' / ' + reportedTotal + ').'
-            );
         }
     }
 
@@ -426,11 +520,12 @@ function fetchAllSessionsInWindow_(windowStartMs, windowEndMs, runStartMs) {
         sessions: allSessions,
         apiCalls: apiCalls,
         initialTotal: initialTotal,
-        completed: completed
+        completed: completed,
+        gaps: gaps
     };
 }
 
-function fetchSessionsPageWithPagination_(startIso, endIso, runStartMs) {
+function fetchSessionsPageWithPagination_(startIso, endIso, deadlineMs) {
     const collected = [];
     const seenCursors = {};
     let cursor = null;
@@ -439,7 +534,7 @@ function fetchSessionsPageWithPagination_(startIso, endIso, runStartMs) {
     let completed = true;
 
     while (true) {
-        if (Date.now() - runStartMs > CONFIG.MAX_RUNTIME_MS) {
+        if (Date.now() > deadlineMs) {
             completed = false;
             break;
         }
@@ -451,7 +546,7 @@ function fetchSessionsPageWithPagination_(startIso, endIso, runStartMs) {
         if (res.code === 401) {
             throw new Error(
                 'GreyNoise API rejected the key (HTTP 401 unauthorized). ' +
-                'Check CONFIG.API_KEY.'
+                'Check Script Property "' + (CONFIG.API_KEY_PROP_NAME || 'GREYNOISE_API_KEY') + '".'
             );
         }
 
@@ -593,9 +688,14 @@ function fetchCommunityIpContext_(ip) {
 }
 
 function getCleanApiKey_() {
-    const key = String(CONFIG.API_KEY || '').trim();
+    const propName = CONFIG.API_KEY_PROP_NAME || 'GREYNOISE_API_KEY';
+    const propVal = PropertiesService.getScriptProperties().getProperty(propName);
+    const key = String(propVal || '').trim();
     if (!key || key === 'YOUR_GREYNOISE_API_KEY_HERE') {
-        throw new Error('Please configure your GreyNoise API key in CONFIG.API_KEY first.');
+        throw new Error(
+            'GreyNoise API key not configured. Add Script Property "' + propName +
+            '" in Apps Script Project Settings -> Script Properties (or call setApiKey(key)).'
+        );
     }
     return key;
 }
@@ -632,14 +732,15 @@ function executeGreyNoiseGet_(url, maxAttempts) {
 }
 
 // ============================================================================
-// ENRICHMENT LOGIC & UNIFIED v3.0 SCHEMA
+// ENRICHMENT LOGIC & UNIFIED v3.1 SCHEMA
 // ============================================================================
 
-function enrichSpecificHourKeys_(hourKeys, runStartMs) {
+function enrichSpecificHourKeys_(hourKeys, deadlineMs, folderCache) {
+    const cache = folderCache || {};
     const cutoffMs = parseIsoToMs_(CONFIG.ONLY_AFTER_UTC);
-    const rootFolder = getOrCreateFolder_(null, CONFIG.ROOT_FOLDER_NAME);
-    const rawFolder = getOrCreateFolder_(rootFolder, CONFIG.RAW_FOLDER_NAME);
-    const enrichedFolder = getOrCreateFolder_(rootFolder, CONFIG.ENRICHED_FOLDER_NAME);
+    const rootFolder = getOrCreateFolder_(null, CONFIG.ROOT_FOLDER_NAME, cache);
+    const rawFolder = getOrCreateFolder_(rootFolder, CONFIG.RAW_FOLDER_NAME, cache);
+    const enrichedFolder = getOrCreateFolder_(rootFolder, CONFIG.ENRICHED_FOLDER_NAME, cache);
 
     const runIpCache = {};
     let ipLookupsUsed = 0;
@@ -653,23 +754,24 @@ function enrichSpecificHourKeys_(hourKeys, runStartMs) {
     let hoursChecked = 0;
 
     for (let h = 0; h < hourKeys.length; h++) {
-        if (Date.now() - runStartMs > CONFIG.MAX_RUNTIME_MS) {
+        if (Date.now() > deadlineMs) {
             stoppedByBudget = true;
             break;
         }
 
         const hourKey = hourKeys[h];
-        const rawIdx = readHourlyJsonlIndex_(rawFolder, hourKey);
+        const rawIdx = readHourlyJsonlIndex_(rawFolder, hourKey, cache);
         if (rawIdx.entries.length === 0) {
             continue;
         }
 
         hoursChecked++;
-        const enrichedIdx = readHourlyJsonlIndex_(enrichedFolder, hourKey);
+        const enrichedIdx = readHourlyJsonlIndex_(enrichedFolder, hourKey, cache);
         const newEntries = [];
+        const batchSeenIds = {};
 
         for (let i = 0; i < rawIdx.entries.length; i++) {
-            if (Date.now() - runStartMs > CONFIG.MAX_RUNTIME_MS) {
+            if (Date.now() > deadlineMs) {
                 stoppedByBudget = true;
                 break;
             }
@@ -684,7 +786,7 @@ function enrichSpecificHourKeys_(hourKeys, runStartMs) {
             const eventId = extractEventId_(rawObj);
             if (!eventId) continue;
 
-            if (enrichedIdx.ids[eventId]) {
+            if (enrichedIdx.ids[eventId] || batchSeenIds[eventId]) {
                 skippedDup++;
                 continue;
             }
@@ -738,12 +840,12 @@ function enrichSpecificHourKeys_(hourKeys, runStartMs) {
                 line: line
             });
 
-            enrichedIdx.ids[eventId] = true;
+            batchSeenIds[eventId] = true;
             enrichedTotal++;
         }
 
         if (newEntries.length > 0) {
-            mergeAndWriteHourlyJsonl_(enrichedFolder, hourKey, newEntries);
+            mergeAndWriteHourlyJsonl_(enrichedFolder, hourKey, newEntries, enrichedIdx, cache);
         }
 
         if (stoppedByBudget) {
@@ -761,6 +863,12 @@ function enrichSpecificHourKeys_(hourKeys, runStartMs) {
         ' | Skipped duplicates: ' + skippedDup +
         (stoppedByBudget ? ' | NOTE: Runtime budget reached; remaining records will process on next run.' : '')
     );
+
+    return {
+        enrichedTotal: enrichedTotal,
+        hoursChecked: hoursChecked,
+        stoppedByBudget: stoppedByBudget
+    };
 }
 
 function buildUnifiedRecord_(raw, eventId, validMs, ipContext) {
@@ -813,7 +921,7 @@ function buildUnifiedRecord_(raw, eventId, validMs, ipContext) {
             packet_pos: Array.isArray(raw.packetPos) ? raw.packetPos : [],
             origin_pcap: extractFirstString_(gnMeta.originFile, null),
             source_type: 'greynoise_swarm_session',
-            schema_version: '3.0'
+            schema_version: '3.1'
         },
         sensor_persona: {
             sensor_id: extractFirstString_(raw['sensor.id'], gnMeta['sensor.id']),
@@ -832,7 +940,7 @@ function buildUnifiedRecord_(raw, eventId, validMs, ipContext) {
             ip_protocol: toNullableNumber_(raw.ipProtocol),
             community_id: net.community_id ? String(net.community_id) : '',
             segment_cnt: toNullableNumber_(raw.segmentCnt),
-            swapped: raw.swapped !== undefined ? Boolean(raw.swapped) : false,
+            swapped: toNullableBoolean_(raw.swapped),
             src_bytes: toNullableNumber_(src.bytes),
             src_packets: toNullableNumber_(src.packets),
             dst_bytes: toNullableNumber_(dst.bytes),
@@ -862,12 +970,12 @@ function buildUnifiedRecord_(raw, eventId, validMs, ipContext) {
             longitude: toNullableNumber_(srcMeta.longitude),
             rdns: srcMeta.rdns ? String(srcMeta.rdns) : '',
             rdns_parent: srcMeta.rdns_parent ? String(srcMeta.rdns_parent) : '',
-            rdns_validated: Boolean(srcMeta.rdns_validated),
-            is_bot: Boolean(srcMeta.is_bot),
-            is_vpn: Boolean(srcMeta.is_vpn),
-            is_tor: Boolean(srcMeta.is_tor),
-            is_mobile: Boolean(srcMeta.is_mobile),
-            is_bogon: Boolean(raw.isBogon),
+            rdns_validated: toNullableBoolean_(srcMeta.rdns_validated),
+            is_bot: toNullableBoolean_(srcMeta.is_bot),
+            is_vpn: toNullableBoolean_(srcMeta.is_vpn),
+            is_tor: toNullableBoolean_(srcMeta.is_tor),
+            is_mobile: toNullableBoolean_(srcMeta.is_mobile),
+            is_bogon: toNullableBoolean_(raw.isBogon),
             vpn_service: srcMeta.vpn_service ? String(srcMeta.vpn_service) : '',
             url: srcMeta.url ? String(srcMeta.url) : ''
         },
@@ -883,12 +991,12 @@ function buildUnifiedRecord_(raw, eventId, validMs, ipContext) {
         greynoise_enrichment: {
             session_classification: sessionClassification,
             classification: mergedClassification,
-            spoofable: raw.spoofable !== undefined ? Boolean(raw.spoofable) : false,
+            spoofable: toNullableBoolean_(raw.spoofable),
             community_lookup_status: lookup._status ? String(lookup._status) : 'skipped',
-            noise: lookup.noise !== undefined ? Boolean(lookup.noise) : null,
-            riot: lookup.riot !== undefined ? Boolean(lookup.riot) : false,
+            noise: toNullableBoolean_(lookup.noise),
+            riot: toNullableBoolean_(lookup.riot),
             riot_name: lookup.name ? String(lookup.name) : '',
-            last_seen: lookup.last_seen ? String(lookup.last_seen) : isoUtc,
+            last_seen: lookup.last_seen ? String(lookup.last_seen) : null,
             link: lookup.link ? String(lookup.link) : '',
             message: lookup.message ? String(lookup.message) : ''
         },
@@ -915,8 +1023,8 @@ function extractTcpFingerprint_(raw) {
         tcp_flags_counts: flagsObj,
         ja4t: toStringArray_(tcp.ja4t),
         ja4t_cnt: toNullableNumber_(tcp.ja4tCnt),
-        tcp_syn_validated: raw.tcpSynValidated !== undefined ? Boolean(raw.tcpSynValidated) : false,
-        tcp_syn_ack_validated: raw.tcpSynAckValidated !== undefined ? Boolean(raw.tcpSynAckValidated) : false,
+        tcp_syn_validated: toNullableBoolean_(raw.tcpSynValidated),
+        tcp_syn_ack_validated: toNullableBoolean_(raw.tcpSynAckValidated),
         tcp_seq_src: toNullableNumber_(tcpseq.src),
         tcp_seq_dst: toNullableNumber_(tcpseq.dst),
         src_isn_cnt: toNullableNumber_(raw.srcISNCnt),
@@ -970,18 +1078,58 @@ function extractApplicationPayload_(raw) {
 }
 
 // ============================================================================
-// DRIVE & HOURLY JSONL ARCHIVE MANAGEMENT (YYYY/MM/DD/YYYY-MM-DD_HH.jsonl)
+// DRIVE, FOLDER CACHE, GAP LOG & HOURLY JSONL ARCHIVE MANAGEMENT
 // ============================================================================
 
-function getOrCreateFolder_(parentFolder, name) {
-    const iter = parentFolder ? parentFolder.getFoldersByName(name) : DriveApp.getFoldersByName(name);
-    if (iter.hasNext()) {
-        return iter.next();
-    }
-    return parentFolder ? parentFolder.createFolder(name) : DriveApp.createFolder(name);
+function folderCacheKey_(parentFolder, name) {
+    const parentId = parentFolder
+        ? (typeof parentFolder.getId === 'function' ? parentFolder.getId() : 'parent')
+        : 'ROOT';
+    return parentId + '/' + name;
 }
 
-function getHourlyJsonlFile_(baseFolder, hourKey, createFolders) {
+function getOrCreateFolder_(parentFolder, name, folderCache) {
+    const cacheKey = folderCache ? folderCacheKey_(parentFolder, name) : '';
+    if (folderCache && folderCache[cacheKey]) {
+        return folderCache[cacheKey];
+    }
+
+    const iter = parentFolder ? parentFolder.getFoldersByName(name) : DriveApp.getFoldersByName(name);
+    const folder = iter.hasNext()
+        ? iter.next()
+        : (parentFolder ? parentFolder.createFolder(name) : DriveApp.createFolder(name));
+
+    if (folderCache && folder) {
+        folderCache[cacheKey] = folder;
+    }
+    return folder;
+}
+
+function findOrCreateFolder_(parentFolder, name, createIfMissing, folderCache) {
+    const cacheKey = folderCache ? folderCacheKey_(parentFolder, name) : '';
+    if (folderCache && folderCache[cacheKey]) {
+        return folderCache[cacheKey];
+    }
+
+    const iter = parentFolder ? parentFolder.getFoldersByName(name) : DriveApp.getFoldersByName(name);
+    if (iter.hasNext()) {
+        const existing = iter.next();
+        if (folderCache) folderCache[cacheKey] = existing;
+        return existing;
+    }
+
+    if (!createIfMissing) {
+        return null;
+    }
+
+    const created = parentFolder ? parentFolder.createFolder(name) : DriveApp.createFolder(name);
+    if (folderCache && created) {
+        folderCache[cacheKey] = created;
+    }
+    return created;
+}
+
+function getHourlyJsonlFile_(baseFolder, hourKey, createFolders, folderCache) {
     // hourKey format: 'YYYY-MM-DD_HH'
     const match = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})$/.exec(String(hourKey || ''));
     if (!match) {
@@ -993,23 +1141,14 @@ function getHourlyJsonlFile_(baseFolder, hourKey, createFolders) {
     const day = match[3];
     const fileName = hourKey + '.jsonl';
 
-    const yearIter = baseFolder.getFoldersByName(year);
-    if (!yearIter.hasNext() && !createFolders) {
-        return { folder: null, file: null, fileName: fileName };
-    }
-    const yearFolder = yearIter.hasNext() ? yearIter.next() : baseFolder.createFolder(year);
+    const yearFolder = findOrCreateFolder_(baseFolder, year, createFolders, folderCache);
+    if (!yearFolder) return { folder: null, file: null, fileName: fileName };
 
-    const monthIter = yearFolder.getFoldersByName(month);
-    if (!monthIter.hasNext() && !createFolders) {
-        return { folder: null, file: null, fileName: fileName };
-    }
-    const monthFolder = monthIter.hasNext() ? monthIter.next() : yearFolder.createFolder(month);
+    const monthFolder = findOrCreateFolder_(yearFolder, month, createFolders, folderCache);
+    if (!monthFolder) return { folder: null, file: null, fileName: fileName };
 
-    const dayIter = monthFolder.getFoldersByName(day);
-    if (!dayIter.hasNext() && !createFolders) {
-        return { folder: null, file: null, fileName: fileName };
-    }
-    const dayFolder = dayIter.hasNext() ? dayIter.next() : monthFolder.createFolder(day);
+    const dayFolder = findOrCreateFolder_(monthFolder, day, createFolders, folderCache);
+    if (!dayFolder) return { folder: null, file: null, fileName: fileName };
 
     const fileIter = dayFolder.getFilesByName(fileName);
     const file = fileIter.hasNext() ? fileIter.next() : null;
@@ -1017,13 +1156,19 @@ function getHourlyJsonlFile_(baseFolder, hourKey, createFolders) {
     return { folder: dayFolder, file: file, fileName: fileName };
 }
 
-function readHourlyJsonlIndex_(baseFolder, hourKey) {
-    const ref = getHourlyJsonlFile_(baseFolder, hourKey, false);
+function readHourlyJsonlIndex_(baseFolder, hourKey, folderCache) {
+    const ref = getHourlyJsonlFile_(baseFolder, hourKey, false, folderCache);
     const ids = {};
     const entries = [];
 
     if (!ref.file) {
-        return { ids: ids, entries: entries };
+        return {
+            ids: ids,
+            entries: entries,
+            file: null,
+            folder: ref.folder,
+            fileName: ref.fileName
+        };
     }
 
     const text = ref.file.getBlob().getDataAsString('UTF-8');
@@ -1047,16 +1192,29 @@ function readHourlyJsonlIndex_(baseFolder, hourKey) {
         } catch (e) {}
     }
 
-    return { ids: ids, entries: entries };
+    return {
+        ids: ids,
+        entries: entries,
+        file: ref.file,
+        folder: ref.folder,
+        fileName: ref.fileName
+    };
 }
 
-function mergeAndWriteHourlyJsonl_(baseFolder, hourKey, newEntries) {
+function mergeAndWriteHourlyJsonl_(baseFolder, hourKey, newEntries, cachedIndex, folderCache) {
     if (!newEntries || newEntries.length === 0) return;
 
-    const ref = getHourlyJsonlFile_(baseFolder, hourKey, true);
-    const existing = readHourlyJsonlIndex_(baseFolder, hourKey);
-    const merged = existing.entries.slice();
+    const existing = cachedIndex || readHourlyJsonlIndex_(baseFolder, hourKey, folderCache);
+    if (!existing.folder) {
+        const ref = getHourlyJsonlFile_(baseFolder, hourKey, true, folderCache);
+        existing.folder = ref.folder;
+        existing.file = ref.file;
+        existing.fileName = ref.fileName;
+    }
+
+    const merged = existing.entries;
     const seen = existing.ids;
+    let addedInMerge = 0;
 
     for (let i = 0; i < newEntries.length; i++) {
         const item = newEntries[i];
@@ -1069,7 +1227,10 @@ function mergeAndWriteHourlyJsonl_(baseFolder, hourKey, newEntries) {
             tsMs: item.tsMs !== null ? item.tsMs : 0,
             line: item.line
         });
+        addedInMerge++;
     }
+
+    if (addedInMerge === 0) return;
 
     merged.sort(function(a, b) {
         if (a.tsMs !== b.tsMs) return a.tsMs - b.tsMs;
@@ -1078,11 +1239,69 @@ function mergeAndWriteHourlyJsonl_(baseFolder, hourKey, newEntries) {
 
     const content = merged.map(function(x) { return x.line; }).join('\n') + '\n';
 
-    if (ref.file) {
-        ref.file.setContent(content);
+    if (existing.file) {
+        existing.file.setContent(content);
     } else {
-        ref.folder.createFile(ref.fileName, content, 'application/x-ndjson');
+        existing.file = existing.folder.createFile(existing.fileName, content, 'application/x-ndjson');
     }
+}
+
+function appendCollectionGaps_(rootFolder, newGaps, folderCache) {
+    if (!newGaps || newGaps.length === 0) return 0;
+
+    const reportsFolder = getOrCreateFolder_(rootFolder, CONFIG.REPORTS_FOLDER_NAME, folderCache);
+    const fileName = CONFIG.GAPS_LOG_FILENAME || 'collection_gaps.jsonl';
+    const fileIter = reportsFolder.getFilesByName(fileName);
+    const existingFile = fileIter.hasNext() ? fileIter.next() : null;
+
+    const gapByKey = {};
+    const records = [];
+
+    if (existingFile) {
+        const text = existingFile.getBlob().getDataAsString('UTF-8');
+        const lines = text.split('\n');
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i].trim();
+            if (!line) continue;
+            try {
+                const parsed = JSON.parse(line);
+                if (parsed && parsed.start_utc && parsed.end_utc) {
+                    const key = parsed.start_utc + '|' + parsed.end_utc;
+                    if (!gapByKey[key]) {
+                        gapByKey[key] = true;
+                        records.push(parsed);
+                    }
+                }
+            } catch (e) {}
+        }
+    }
+
+    let added = 0;
+    for (let j = 0; j < newGaps.length; j++) {
+        const g = newGaps[j];
+        if (!g || !g.start_utc || !g.end_utc) continue;
+        const key = g.start_utc + '|' + g.end_utc;
+        if (gapByKey[key]) continue;
+        gapByKey[key] = true;
+        records.push(g);
+        added++;
+    }
+
+    if (added === 0) return 0;
+
+    records.sort(function(a, b) {
+        if (a.start_utc !== b.start_utc) return a.start_utc < b.start_utc ? -1 : 1;
+        return a.end_utc < b.end_utc ? -1 : (a.end_utc > b.end_utc ? 1 : 0);
+    });
+
+    const content = records.map(serializeSingleLineJson_).filter(Boolean).join('\n') + '\n';
+    if (existingFile) {
+        existingFile.setContent(content);
+    } else {
+        reportsFolder.createFile(fileName, content, 'application/x-ndjson');
+    }
+
+    return added;
 }
 
 function collectAllHourKeysInFolder_(baseFolder) {
@@ -1266,6 +1485,11 @@ function toNullableNumber_(val) {
     return isNaN(n) ? null : n;
 }
 
+function toNullableBoolean_(val) {
+    if (val === undefined || val === null || val === '') return null;
+    return Boolean(val);
+}
+
 function extractActiveTcpFlags_(flagsObj) {
     if (!flagsObj || typeof flagsObj !== 'object') return [];
     const active = [];
@@ -1344,5 +1568,61 @@ function extractActorsTagsAndCves_(obj) {
         intentions: Object.keys(intentions),
         confidences: Object.keys(confidences),
         details: details
+    };
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+        CONFIG: CONFIG,
+        WATERMARK_PROP_KEY: WATERMARK_PROP_KEY,
+        setApiKey: setApiKey,
+        testApiKey: testApiKey,
+        collectAndEnrich: collectAndEnrich,
+        runFullPipeline: runFullPipeline,
+        resetWatermark: resetWatermark,
+        collectRawSessions: collectRawSessions,
+        enrichSessions: enrichSessions,
+        enrichFullArchive: enrichFullArchive,
+        installTriggers: installTriggers,
+        removeTriggers: removeTriggers,
+        createIntervalTrigger_: createIntervalTrigger_,
+        runRawCollection_: runRawCollection_,
+        fetchAllSessionsInWindow_: fetchAllSessionsInWindow_,
+        fetchSessionsPageWithPagination_: fetchSessionsPageWithPagination_,
+        buildSessionsUrl_: buildSessionsUrl_,
+        fetchSessionDetailById_: fetchSessionDetailById_,
+        fetchCommunityIpContext_: fetchCommunityIpContext_,
+        getCleanApiKey_: getCleanApiKey_,
+        executeGreyNoiseGet_: executeGreyNoiseGet_,
+        enrichSpecificHourKeys_: enrichSpecificHourKeys_,
+        buildUnifiedRecord_: buildUnifiedRecord_,
+        extractTcpFingerprint_: extractTcpFingerprint_,
+        extractApplicationPayload_: extractApplicationPayload_,
+        folderCacheKey_: folderCacheKey_,
+        getOrCreateFolder_: getOrCreateFolder_,
+        findOrCreateFolder_: findOrCreateFolder_,
+        getHourlyJsonlFile_: getHourlyJsonlFile_,
+        readHourlyJsonlIndex_: readHourlyJsonlIndex_,
+        mergeAndWriteHourlyJsonl_: mergeAndWriteHourlyJsonl_,
+        appendCollectionGaps_: appendCollectionGaps_,
+        collectAllHourKeysInFolder_: collectAllHourKeysInFolder_,
+        scanFolderForHourKeys_: scanFolderForHourKeys_,
+        withScriptLock_: withScriptLock_,
+        parseIsoToMs_: parseIsoToMs_,
+        normalizeToEpochMs_: normalizeToEpochMs_,
+        formatHourKeyUtc_: formatHourKeyUtc_,
+        getRecentHourKeysUtc_: getRecentHourKeysUtc_,
+        extractEventId_: extractEventId_,
+        extractEventTimestampMs_: extractEventTimestampMs_,
+        extractProfileName_: extractProfileName_,
+        isProfileAllowed_: isProfileAllowed_,
+        hasPayloadData_: hasPayloadData_,
+        serializeSingleLineJson_: serializeSingleLineJson_,
+        extractFirstString_: extractFirstString_,
+        toStringArray_: toStringArray_,
+        toNullableNumber_: toNullableNumber_,
+        toNullableBoolean_: toNullableBoolean_,
+        extractActiveTcpFlags_: extractActiveTcpFlags_,
+        extractActorsTagsAndCves_: extractActorsTagsAndCves_
     };
 }
