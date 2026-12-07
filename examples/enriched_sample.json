@@ -1,0 +1,221 @@
+{
+  "event_meta": {
+    "event_id": "gn-sess-example-00000000-0000-4000-8000-000000000001",
+    "timestamp_utc": "2026-12-07T08:14:22.415Z",
+    "timestamp_raw": "2026-12-07T08:14:22.415Z",
+    "first_packet_utc": "2026-12-07T08:14:22.415Z",
+    "first_packet_ms": 1796631262415,
+    "last_packet_utc": "2026-12-07T08:14:23.102Z",
+    "last_packet_ms": 1796631263102,
+    "duration_ms": 687,
+    "spi_gen_timestamp_ms": 1796631265000,
+    "spi_loader_timestamp_ms": 1796631271000,
+    "ingest_delay_ms": 8585,
+    "ingested_at_utc": "2026-12-07T08:25:04.120Z",
+    "node": "gn-sensor-example-01",
+    "file_id": [
+      "pcap-00000000-0001"
+    ],
+    "packet_pos": [
+      128,
+      256
+    ],
+    "origin_pcap": "capture_20261207_0814.pcap",
+    "source_type": "greynoise_swarm_session",
+    "schema_version": "3.0"
+  },
+  "sensor_persona": {
+    "sensor_id": "sensor-00000000-0000-0000-0000-000000000001",
+    "sensor_name": "swarm-sensor-example",
+    "profile_id": "persona-00000000-0000-0000-0000-000000000001",
+    "profile_name": "FUXA",
+    "workspace_id": "ws-00000000-0000-0000-0000-000000000001"
+  },
+  "network_flow": {
+    "src_ip": "198.51.100.24",
+    "src_port": 54321,
+    "dst_ip": "203.0.113.42",
+    "dst_port": 1881,
+    "protocols": [
+      "http",
+      "tcp"
+    ],
+    "protocol_cnt": 2,
+    "ip_protocol": 6,
+    "community_id": "1:exampleCommunityIdHashPlaceholder=",
+    "segment_cnt": 6,
+    "swapped": false,
+    "src_bytes": 612,
+    "src_packets": 5,
+    "dst_bytes": 438,
+    "dst_packets": 4,
+    "client_bytes": 348,
+    "server_bytes": 214,
+    "tot_data_bytes": 562,
+    "bytes_total": 1050,
+    "packets_total": 9,
+    "has_payload": true
+  },
+  "tcp_fingerprint": {
+    "tcp_flags_active": [
+      "SYN",
+      "SYN-ACK",
+      "ACK",
+      "PSH",
+      "FIN"
+    ],
+    "tcp_flags_counts": {
+      "syn": 1,
+      "syn-ack": 1,
+      "ack": 5,
+      "psh": 2,
+      "fin": 2,
+      "rst": 0,
+      "urg": 0
+    },
+    "ja4t": [
+      "64240_2-4-8-1-3_1460_7"
+    ],
+    "ja4t_cnt": 1,
+    "tcp_syn_validated": true,
+    "tcp_syn_ack_validated": true,
+    "tcp_seq_src": 1048576001,
+    "tcp_seq_dst": 2097152001,
+    "src_isn_cnt": 1,
+    "dst_isn_cnt": 1,
+    "src_ttl": [
+      54
+    ],
+    "dst_ttl": [
+      64
+    ],
+    "src_ttl_cnt": 1,
+    "dst_ttl_cnt": 1,
+    "src_rir": "RIPE",
+    "dst_rir": "RIPE"
+  },
+  "application_payload": {
+    "http": {
+      "method": "POST",
+      "uri": "/api/runscript",
+      "path": "/api/runscript",
+      "host": "203.0.113.42:1881",
+      "user_agent": "Mozilla/5.0 (compatible; ExampleScanner/1.0)",
+      "status_code": "200",
+      "request_headers": [
+        "host",
+        "user-agent",
+        "content-type",
+        "content-length"
+      ],
+      "response_headers": [
+        "content-type",
+        "content-length"
+      ],
+      "body_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ]
+    },
+    "tls": {
+      "sni": "",
+      "ja3": [],
+      "ja3s": [],
+      "ja4": [],
+      "version": [],
+      "cipher": []
+    },
+    "ssh": {
+      "version": [],
+      "hassh": [],
+      "hassh_server": []
+    },
+    "dns": {
+      "host": [],
+      "query_type": [],
+      "ip": []
+    }
+  },
+  "source_intel": {
+    "asn": "AS64496",
+    "org": "Example Hosting Network Ltd",
+    "domain": "example.net",
+    "carrier": "",
+    "datacenter": "Example DC-01",
+    "route": "198.51.100.0/24",
+    "network_type": "hosting",
+    "country": "Example Country",
+    "country_code": "EX",
+    "region": "Example Region",
+    "city": "Example City",
+    "latitude": 0.0,
+    "longitude": 0.0,
+    "rdns": "scanner-24.example.net",
+    "rdns_parent": "example.net",
+    "rdns_validated": true,
+    "is_bot": false,
+    "is_vpn": false,
+    "is_tor": false,
+    "is_mobile": false,
+    "is_bogon": false,
+    "vpn_service": "",
+    "url": ""
+  },
+  "destination_intel": {
+    "asn": "AS64500",
+    "org": "Example Cloud Provider",
+    "country_code": "EX",
+    "region": "Example Region",
+    "city": "Example City",
+    "route": "203.0.113.0/24",
+    "rdns": "sensor-42.example.org"
+  },
+  "greynoise_enrichment": {
+    "session_classification": "malicious",
+    "classification": "malicious",
+    "spoofable": false,
+    "community_lookup_status": "hit",
+    "noise": true,
+    "riot": false,
+    "riot_name": "",
+    "last_seen": "2026-12-07",
+    "link": "https://viz.greynoise.io/ip/198.51.100.24",
+    "message": "Success"
+  },
+  "tags_classification": {
+    "actors": [],
+    "tags": [
+      "FUXA RCE Attempt",
+      "HTTP POST Scanner"
+    ],
+    "categories": [
+      "worm",
+      "tool"
+    ],
+    "sub_categories": [
+      "exploit"
+    ],
+    "cves": [
+      "CVE-2026-00001"
+    ],
+    "intentions": [
+      "malicious"
+    ],
+    "confidences": [
+      "high"
+    ],
+    "tag_details": [
+      {
+        "id": "tag-example-0001",
+        "name": "FUXA RCE Attempt",
+        "category": "worm",
+        "sub_category": "exploit",
+        "intention": "malicious",
+        "confidence": "high",
+        "official": true,
+        "cves": [
+          "CVE-2026-00001"
+        ]
+      }
+    ]
+  }
+}
